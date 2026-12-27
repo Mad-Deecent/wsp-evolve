@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies (CPU torch)
+        run: |
+          uv venv
+          uv pip install --extra-index-url https://download.pytorch.org/whl/cpu "torch>=2.2"
+          uv pip install -e ".[dev]"
+      - name: Run test suite
+        run: uv run pytest -v
+      - name: Validate bundled recipe catalog
+        run: |
+          uv run wsp list-recipes
+          uv run wsp validate-recipe r1-distill-qwen-1.5b/oe-tapered-safe-r16 --require-marketplace-gates
+          uv run wsp validate-recipe qwen2.5-1.5b/simplerl-band0-4 --require-marketplace-gates
+          uv run wsp validate-recipe r1-distill-qwen-1.5b/balanced-seed-r4

@@ -1,0 +1,200 @@
+"""Command-line interface (`wsp`) for wsp-evolve."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from wsp_evolve.catalog import list_catalog_recipes, resolve_recipe_ref, validate_recipe_bundle
+from wsp_evolve.core import (
+    cache_donor_basis,
+    check_compatibility,
+    compile_delta,
+    generate_spectrum_matched_randctrl,
+    resolve_model_dir,
+)
+from wsp_evolve.evoswarm_bridge import scaffold_evoswarm_project
+from wsp_evolve.exporters import get_exporter
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    report = check_compatibility(args.base, args.donors, topk=args.topk, device=args.device)
+    print(f"Base: {report.base_id} (arch={report.arch_family}, auto_lora_dtype={report.recommended_lora_dtype})")
+    for d in report.donors:
+        tag = d.verdict.upper()
+        print(
+            f"  [{tag:6s}] {d.donor_id}: rel_fro={d.mean_rel_fro*100:.4f}% "
+            f"embed={d.embed_mean_rel_fro*100:.4f}% lm_head={d.lm_head_mean_rel_fro*100:.4f}% "
+            f"stable_rank={d.mean_stable_rank:.2f} top16={d.mean_top16_energy*100:.1f}%"
+        )
+        for r in d.reasons:
+            print(f"           - {r}")
+    if args.json:
+        out_p = Path(args.json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8")
+        print(f"Saved report -> {out_p}")
+    return 0 if report.overall_verdict != "red" else 2
+
+
+def _cmd_cache_basis(args: argparse.Namespace) -> int:
+    out = cache_donor_basis(
+        base_model=args.base,
+        donor_model=args.donor,
+        out_dir=args.out,
+        rank=args.rank,
+        device=args.device,
+        force=args.force,
+    )
+    print(f"Cached top-{args.rank} SVD basis -> {out}")
+    return 0
+
+
+def _cmd_list_recipes(_: argparse.Namespace) -> int:
+    entries = list_catalog_recipes()
+    if not entries:
+        print("No bundled recipes found.")
+        return 0
+    print(f"{'SLUG':44s} {'RANK':>4s} {'DONORS':>6s} {'GATE':>10s}")
+    print("-" * 68)
+    for e in entries:
+        if e.scorecard is None:
+            gate = "unscored"
+        else:
+            fails = e.scorecard.verify_marketplace_gates(e.recipe)
+            gate = "PASS" if not fails else "PRESET"
+        print(f"{e.slug:44s} {e.recipe.max_rank:4d} {len(e.recipe.donors):6d} {gate:>10s}")
+    return 0
+
+
+def _cmd_validate_recipe(args: argparse.Namespace) -> int:
+    recipe, sc, failures = validate_recipe_bundle(
+        args.recipe,
+        scorecard_path=args.scorecard,
+        require_marketplace_gates=args.require_marketplace_gates,
+    )
+    print(f"Schema OK: {recipe.slug} (sha256={recipe.canonical_sha256()[:12]}, donors={len(recipe.donors)}, max_rank={recipe.max_rank})")
+    if sc is not None:
+        if failures:
+            print(f"Marketplace gates: NOT MET ({'; '.join(failures)})")
+        else:
+            print("Marketplace gates: PASS")
+    return 0
+
+
+def _parse_donor_basis_args(items: list[str] | None) -> dict[str, Path]:
+    out: dict[str, Path] = {}
+    for item in items or []:
+        if "=" not in item:
+            raise ValueError(f"Expected name=path for --donor-basis, got {item!r}.")
+        k, v = item.split("=", 1)
+        out[k.strip()] = Path(v.strip())
+    return out
+
+
+def _cmd_build(args: argparse.Namespace) -> int:
+    entry = resolve_recipe_ref(args.recipe)
+    recipe = entry.recipe
+    donor_bases = _parse_donor_basis_args(args.donor_basis)
+
+    if args.bases_dir:
+        broot = Path(args.bases_dir)
+        for d in recipe.donors:
+            if d.name not in donor_bases:
+                direct = broot / d.name
+                matches = sorted(broot.glob(f"*{d.name}*"))
+                if direct.is_dir() and (direct / "svd_basis.safetensors").exists():
+                    donor_bases[d.name] = direct
+                elif matches:
+                    donor_bases[d.name] = matches[0]
+
+    delta = compile_delta(recipe, donor_bases, device=args.device)
+    if args.randctrl_seed is not None:
+        delta = generate_spectrum_matched_randctrl(delta, seed=args.randctrl_seed)
+
+    exporter = get_exporter(args.format)
+    export_kwargs: dict[str, object] = {}
+    if args.format == "peft":
+        export_kwargs["lora_dtype"] = args.lora_dtype if args.lora_dtype != "auto" else delta.lora_dtype
+    elif args.format == "merged":
+        base_dir = resolve_model_dir(args.base_dir or recipe.base_model.model_id)
+        export_kwargs["base_dir"] = base_dir
+        export_kwargs["out_dtype"] = args.lora_dtype if args.lora_dtype != "auto" else "fp32"
+        export_kwargs["allow_ulp_loss"] = args.allow_ulp_loss
+
+    out = exporter.export(delta, args.out, **export_kwargs)
+    print(f"Exported {args.format} cartridge ({delta.name}, r={delta.effective_rank}, dtype={delta.lora_dtype}) -> {out}")
+    return 0
+
+
+def _cmd_init_evoswarm(args: argparse.Namespace) -> int:
+    entry = resolve_recipe_ref(args.recipe)
+    out = scaffold_evoswarm_project(args.out_dir, entry.recipe, vllm_url=args.vllm_url)
+    print(f"Scaffolded EvoSwarm + Legion multi-cartridge workspace -> {out}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="wsp", description="Zero-training Weight-Space Programming CLI.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_chk = sub.add_parser("check", help="Run streaming ABI and spectral compatibility gate.")
+    p_chk.add_argument("base", help="Base model path or Hugging Face repo ID.")
+    p_chk.add_argument("donors", nargs="+", help="One or more donor checkpoint paths or HF repo IDs.")
+    p_chk.add_argument("--topk", type=int, default=64)
+    p_chk.add_argument("--device", default="auto")
+    p_chk.add_argument("--json", default="", help="Optional output JSON report path.")
+    p_chk.set_defaults(func=_cmd_check)
+
+    p_cb = sub.add_parser("cache-basis", help="Cache top-k SVD basis for a base->donor pair.")
+    p_cb.add_argument("--base", required=True)
+    p_cb.add_argument("--donor", required=True)
+    p_cb.add_argument("--out", required=True)
+    p_cb.add_argument("--rank", type=int, default=64)
+    p_cb.add_argument("--device", default="auto")
+    p_cb.add_argument("--force", action="store_true")
+    p_cb.set_defaults(func=_cmd_cache_basis)
+
+    p_ls = sub.add_parser("list-recipes", help="List bundled curated recipes.")
+    p_ls.set_defaults(func=_cmd_list_recipes)
+
+    p_val = sub.add_parser("validate-recipe", help="Validate recipe YAML and optional scorecard JSON.")
+    p_val.add_argument("recipe")
+    p_val.add_argument("--scorecard", default=None)
+    p_val.add_argument("--require-marketplace-gates", action="store_true")
+    p_val.set_defaults(func=_cmd_validate_recipe)
+
+    p_bld = sub.add_parser("build", help="Compile a recipe into a PEFT LoRA or merged checkpoint.")
+    p_bld.add_argument("recipe", help="Bundled recipe slug or path to recipe.yaml.")
+    p_bld.add_argument("--out", required=True)
+    p_bld.add_argument("--donor-basis", action="append", help="Mapping name=basis_dir (repeatable).")
+    p_bld.add_argument("--bases-dir", default="", help="Directory to auto-match donor basis subdirectories.")
+    p_bld.add_argument("--format", choices=("peft", "merged"), default="peft")
+    p_bld.add_argument("--base-dir", default="", help="Required only for --format merged if not local.")
+    p_bld.add_argument("--lora-dtype", choices=("auto", "fp16", "bf16", "fp32"), default="auto")
+    p_bld.add_argument("--device", default="auto")
+    p_bld.add_argument("--randctrl-seed", type=int, default=None)
+    p_bld.add_argument("--allow-ulp-loss", action="store_true")
+    p_bld.set_defaults(func=_cmd_build)
+
+    p_evo = sub.add_parser("init-evoswarm", help="Scaffold a 1:1 EvoSwarm + Legion multi-cartridge project.")
+    p_evo.add_argument("out_dir")
+    p_evo.add_argument("--recipe", default="r1-distill-qwen-1.5b/oe-tapered-safe-r16")
+    p_evo.add_argument("--vllm-url", default="http://localhost:8000/v1")
+    p_evo.set_defaults(func=_cmd_init_evoswarm)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except Exception as exc:
+        print(f"wsp error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

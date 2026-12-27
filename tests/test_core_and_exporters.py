@@ -1,0 +1,165 @@
+"""Unit tests for streaming SVD core, compatibility gates, randctrl, and exporters (Seam 2)."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
+
+from wsp_evolve.core import (
+    cache_donor_basis,
+    check_compatibility,
+    compile_delta,
+    fast_topk_svd,
+    generate_spectrum_matched_randctrl,
+    resolve_lora_dtype,
+)
+from wsp_evolve.exporters import get_exporter
+from wsp_evolve.schema import BaseModelSpec, DonorSpec, RecipeSpec
+
+
+def _make_synthetic_ckpt(
+    directory: Path,
+    weights: dict[str, torch.Tensor],
+    model_type: str = "qwen2",
+    vocab_size: int = 32,
+) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    save_file(weights, str(directory / "model.safetensors"))
+    cfg = {
+        "model_type": model_type,
+        "architectures": ["Qwen2ForCausalLM"],
+        "hidden_size": 32,
+        "intermediate_size": 48,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "vocab_size": vocab_size,
+    }
+    (directory / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    (directory / "tokenizer_config.json").write_text(json.dumps({"bos_token": "<s>", "eos_token": "</s>"}), encoding="utf-8")
+    return directory
+
+
+def _base_weights(seed: int = 0) -> dict[str, torch.Tensor]:
+    g = torch.Generator().manual_seed(seed)
+    return {
+        "model.embed_tokens.weight": torch.randn((32, 32), generator=g, dtype=torch.float32) * 0.1,
+        "lm_head.weight": torch.randn((32, 32), generator=g, dtype=torch.float32) * 0.1,
+        "model.layers.0.input_layernorm.weight": torch.ones(32, dtype=torch.float32),
+        "model.layers.0.self_attn.q_proj.weight": torch.randn((32, 32), generator=g, dtype=torch.float32) * 0.1,
+        "model.layers.0.self_attn.k_proj.weight": torch.randn((32, 32), generator=g, dtype=torch.float32) * 0.1,
+        "model.layers.0.self_attn.v_proj.weight": torch.randn((32, 32), generator=g, dtype=torch.float32) * 0.1,
+        "model.layers.0.mlp.down_proj.weight": torch.randn((32, 48), generator=g, dtype=torch.float32) * 0.1,
+    }
+
+
+class TestCoreAndExporters(unittest.TestCase):
+    def test_no_load_file_used_in_src(self):
+        src_root = Path(__file__).resolve().parents[1] / "src" / "wsp_evolve"
+        for p in src_root.rglob("*.py"):
+            self.assertNotIn("load_file(", p.read_text(encoding="utf-8"), msg=f"Found load_file in {p}")
+
+    def test_auto_lora_dtype_t4_vs_ampere(self):
+        self.assertEqual(resolve_lora_dtype("auto", torch.device("cpu")), "fp16")
+        with mock.patch("torch.cuda.get_device_capability", return_value=(7, 5)):
+            self.assertEqual(resolve_lora_dtype("auto", torch.device("cuda", 0)), "fp16")
+        with mock.patch("torch.cuda.get_device_capability", return_value=(8, 9)):
+            self.assertEqual(resolve_lora_dtype("auto", torch.device("cuda", 0)), "bf16")
+
+    def test_fast_topk_svd_tall_and_wide(self):
+        g = torch.Generator().manual_seed(7)
+        for shape in ((48, 32), (32, 48)):
+            M = torch.randn(shape, generator=g, dtype=torch.float32)
+            Uk, Sk, Vhk, s2 = fast_topk_svd(M, 8)
+            _, S_ref, _ = torch.linalg.svd(M.double(), full_matrices=False)
+            self.assertTrue(torch.allclose(Sk, S_ref[:8].float(), atol=1e-4, rtol=1e-4))
+            recon = (Uk * Sk.unsqueeze(0)) @ Vhk
+            self.assertEqual(recon.shape, shape)
+            self.assertAlmostEqual(float(s2.sum().item()), float((S_ref**2).sum().item()), places=3)
+
+    def test_check_green_and_red_verdicts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bw = _base_weights(1)
+            base_dir = _make_synthetic_ckpt(root / "base", bw)
+
+            # Green donor: tiny rank-2 shift on projections only (frozen embeddings)
+            gw = {k: v.clone() for k, v in bw.items()}
+            g = torch.Generator().manual_seed(2)
+            u = torch.randn((32, 2), generator=g)
+            v = torch.randn((32, 2), generator=g)
+            gw["model.layers.0.self_attn.q_proj.weight"] += 1e-4 * (u @ v.T)
+            green_dir = _make_synthetic_ckpt(root / "green", gw)
+
+            rep_g = check_compatibility(base_dir, [green_dir], device="cpu")
+            self.assertEqual(rep_g.overall_verdict, "green")
+            self.assertTrue(rep_g.donors[0].ulp_bf16_merge_risk)
+
+            # Red donor: shifted embedding ABI + broad noise
+            rw = {k: v.clone() for k, v in bw.items()}
+            rw["model.embed_tokens.weight"] += 0.05 * torch.randn_like(rw["model.embed_tokens.weight"])
+            rw["model.layers.0.self_attn.q_proj.weight"] += 0.05 * torch.randn_like(rw["model.layers.0.self_attn.q_proj.weight"])
+            red_dir = _make_synthetic_ckpt(root / "red", rw)
+
+            rep_r = check_compatibility(base_dir, [red_dir], device="cpu")
+            self.assertEqual(rep_r.overall_verdict, "red")
+
+    def test_cache_compile_randctrl_peft_and_merged_ulp_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bw = _base_weights(10)
+            base_dir = _make_synthetic_ckpt(root / "base", bw)
+
+            dw = {k: v.clone() for k, v in bw.items()}
+            g = torch.Generator().manual_seed(20)
+            # Tiny 0.05% rank-2 shift on q_proj only (triggers packed qkv sibling padding & bf16 ULP guard)
+            d_q = torch.randn((32, 2), generator=g) @ torch.randn((2, 32), generator=g)
+            d_q = d_q / torch.linalg.vector_norm(d_q) * (0.0005 * torch.linalg.vector_norm(bw["model.layers.0.self_attn.q_proj.weight"]))
+            dw["model.layers.0.self_attn.q_proj.weight"] += d_q
+            donor_dir = _make_synthetic_ckpt(root / "donor", dw)
+
+            basis_dir = cache_donor_basis(base_dir, donor_dir, root / "basis", rank=4, device="cpu")
+            self.assertTrue((basis_dir / "svd_basis.safetensors").exists())
+
+            recipe = RecipeSpec(
+                slug="unit/test-q",
+                title="Test Q",
+                description="Unit test",
+                base_model=BaseModelSpec(model_id=str(base_dir), arch="qwen2", num_layers=2),
+                max_rank=4,
+                donors=[DonorSpec(name="d1", model_id=str(donor_dir), band_weights={"0:2": 1.0})],
+            )
+            delta = compile_delta(recipe, {"d1": basis_dir}, device="cpu")
+            peft_dir = get_exporter("peft").export(delta, root / "peft_out", lora_dtype="fp16")
+            cfg = json.loads((peft_dir / "adapter_config.json").read_text())
+            self.assertEqual(cfg["r"], 2)
+            # Packed-group sibling padding emits k_proj & v_proj zero-padded LoRAs alongside q_proj
+            self.assertTrue({"q_proj", "k_proj", "v_proj"}.issubset(set(cfg["target_modules"])))
+
+            # Exact spectrum-matched random control
+            rc = generate_spectrum_matched_randctrl(delta, seed=3407)
+            for k, (B_ref, A_ref) in delta.factors.items():
+                B_r, A_r = rc.factors[k]
+                s_ref = torch.linalg.svdvals(B_ref @ A_ref)
+                s_rc = torch.linalg.svdvals(B_r @ A_r)
+                self.assertTrue(torch.allclose(s_ref, s_rc, atol=1e-4, rtol=1e-3))
+
+            # MergedExporter MUST refuse bf16 when relative displacement < 0.2%
+            with self.assertRaises(ValueError):
+                get_exporter("merged").export(delta, root / "merged_bf16", base_dir=base_dir, out_dtype="bf16")
+
+            # MergedExporter succeeds cleanly in fp32 and reconstructs donor shift
+            merged_dir = get_exporter("merged").export(delta, root / "merged_fp32", base_dir=base_dir, out_dtype="fp32")
+            with safe_open(str(merged_dir / "model.safetensors"), framework="pt", device="cpu") as f:
+                wq_m = f.get_tensor("model.layers.0.self_attn.q_proj.weight")
+            self.assertTrue(torch.allclose(wq_m, dw["model.layers.0.self_attn.q_proj.weight"], atol=1e-5))
+
+
+if __name__ == "__main__":
+    unittest.main()

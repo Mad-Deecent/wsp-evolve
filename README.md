@@ -1,0 +1,96 @@
+# `wsp-evolve`
+
+**Zero-training Weight-Space Programming (WSP) cartridge compiler, declarative recipe registry, and EvoSwarm distillery.**
+
+`wsp-evolve` extracts compact, hot-swappable PEFT/vLLM LoRA cartridges (`9–35 MB`) directly from differences between a base model and one or more RL post-trained donor checkpoints using streaming SVD — **zero gradient descent, zero fine-tuning, `<1.5 GB` host RAM**.
+
+> **Prerequisite:** Bring **1 or more compatible checkpoints** post-trained from the same base model (sharing its embedding/`lm_head` interface and tokenizer). `wsp check` verifies this in ~30 seconds before you spend GPU time. It does *not* invent skills absent from the donors or bridge rotated-ABI teacher distillations.
+
+---
+
+## Install
+
+```bash
+# Core CLI + streaming SVD engine + curated recipes
+uv tool install .
+
+# Development / editable install with Colab/PEFT and HF Hub extras
+uv pip install -e ".[peft,hub,dev]"
+```
+
+| Environment | Notes |
+| --- | --- |
+| **Free Google Colab T4 (`sm_75`)** | Streaming `safe_open` keeps host RAM `<1.5 GB`; `lora_dtype="auto"` automatically picks **`fp16`** (10 mantissa bits, faster & finer than `bf16` on Turing). See [`notebooks/01_colab_t4_quickstart.ipynb`](notebooks/01_colab_t4_quickstart.ipynb). |
+| **Ampere / Hopper / Blackwell (`sm_80+`)** | `lora_dtype="auto"` picks **`bf16`**; serve cartridges via `vLLM --enable-lora` using `VLLMHotSwapBackend`. |
+| **CPU-only laptops** | Works out of the box for `wsp check`, `wsp cache-basis`, `wsp build`, and `wsp validate-recipe`. |
+
+---
+
+## 30-Second CLI Walkthrough
+
+```bash
+# 1. Pre-flight ABI & spectral-concentration gate (GREEN / YELLOW / RED)
+wsp check Qwen/Qwen2.5-1.5B hkust-nlp/Qwen-2.5-1.5B-SimpleRL-Zoo
+
+# 2. Browse curated recipes
+wsp list-recipes
+
+# 3. Validate a recipe & its marketplace scorecard gates
+wsp validate-recipe r1-distill-qwen-1.5b/oe-tapered-safe-r16 --require-marketplace-gates
+
+# 4. Cache a donor's top-64 SVD basis (streaming) & compile a PEFT/vLLM cartridge
+wsp cache-basis --base Qwen/Qwen2.5-1.5B --donor hkust-nlp/Qwen-2.5-1.5B-SimpleRL-Zoo --out ./work/bases/simplerlzoo
+wsp build qwen2.5-1.5b/simplerl-band0-4 --donor-basis simplerlzoo=./work/bases/simplerlzoo --out ./work/cartridges/b0_4
+
+# 5. Generate a QR+SVD spectrum-matched random control for rigorous testing
+wsp build qwen2.5-1.5b/simplerl-band0-4 --donor-basis simplerlzoo=./work/bases/simplerlzoo \
+  --out ./work/cartridges/b0_4_rand --randctrl-seed 3407
+
+# 6. Scaffold a 1:1 EvoSwarm + Hugging Face Legion multi-cartridge workspace
+wsp init-evoswarm ./my_swarm_ws --recipe r1-distill-qwen-1.5b/oe-tapered-safe-r16
+```
+
+---
+
+## Curated Recipe Catalog (`recipes/`)
+
+Instead of redistributing derived weights, `recipes/` stores **declarative ~2 KB YAML recipes** (`wsp-recipe/v1`) paired with verified **`scorecard.json`** files (`wsp-scorecard/v1`). See [`recipes/SCHEMA.md`](recipes/SCHEMA.md) for the PR submission & promotion checklist.
+
+| Slug | Base | Size / Rank | Key Holdout / Eval Result | Guardrails |
+| --- | --- | :---: | :--- | :---: |
+| `r1-distill-qwen-1.5b/oe-tapered-safe-r16` | `R1-Distill-Qwen-1.5B` | `35.27 MB` (`r=16`) | Opposing depth ramps (`Nemotron` down, `DLER` up, `DeepScaleR` mid-MLP); `micro_stem` `+17.32 pp` vs base (`p=5e-5`), `-49.1%` GPU wall-clock, `JSON-ToolCall` `75.00%`, `HumanEval` `78.75%` (`N=179` locked holdout) | **PASS** |
+| `r1-distill-qwen-1.5b/balanced-seed-r4` | `R1-Distill-Qwen-1.5B` | `8.85 MB` (`r=4`) | Ultra-compact 2-donor STEM preset (`micro_stem` `40.75%`, tied with `oe-tapered-safe-r16`); `JSON-ToolCall` fell to `56.25%` vs base `66.67%` | Preset only |
+| `qwen2.5-1.5b/simplerl-band0-4` | `Qwen2.5-1.5B` | `r=4` (`0:4`) | Top 4 singular directions recover `84.1%` of `bf16` RL lift (`16.92%` vs `2.69%`, `p=5e-5`; `N=130`); note heavy termination/looping relief (`74.0% → 46.9%` max-token hits) | **PASS** |
+
+*Terminology precision:* `mean_rel_fro` (`||ΔW||_F / ||W||_F`) measures **relative weight displacement** across the matrix (not parameter sparsity), and `mean_stable_rank` (`||ΔW||_F² / ||ΔW||_2²`) measures **spectral concentration / effective rank** (not a literal count of capabilities).
+
+---
+
+## Architecture (4 Deep-Module Seams)
+
+- **`src/wsp_evolve/arch.py` (`ArchSpec`):** Data-driven taxonomy auto-detected from `config.json` (`qwen2`, `llama`, `gemma2`, `phi3`, `generic_decoder`) + `register_arch()` for custom families.
+- **`src/wsp_evolve/exporters.py` (`CartridgeExporter`):**
+  - `peft` (`PeftLoRAExporter`): standard `adapter_config.json` + `adapter_model.safetensors`, zero-padding packed groups (`qkv_proj`, `gate_up_proj`) for fused loaders.
+  - `merged` (`MergedCheckpointExporter`): streaming full-checkpoint merge with **`base_config_sha256` verification** and a **`bf16` ULP-snapping safety block** when relative weight displacement `< 0.2%`.
+- **`src/wsp_evolve/backends.py` (`EvalBackend`):** `VLLMHotSwapBackend` (`/v1/load_lora_adapter`) and in-process `PeftTransformersBackend` (Colab T4 friendly).
+- **`src/wsp_evolve/evoswarm_bridge.py` (`EvoSwarm` + `Legion`):** Generates 1:1 `initial_program.py` + `evaluator.py` + `config.yaml` (plus Stage-2 `T=0.6, k=4` mirage filter) and a **multi-cartridge Legion `spec.yaml`** routing `planner`, `solver`, and `verifier` roles to distinct LoRA cartridges on one shared `vLLM --enable-lora` base model.
+
+---
+
+## Notebooks
+
+- [`notebooks/01_colab_t4_quickstart.ipynb`](notebooks/01_colab_t4_quickstart.ipynb) — Run `wsp check`, cache SVD basis, compile a cartridge, and hot-swap in-process on a free Colab T4.
+- [`notebooks/02_custom_recipe_and_evoswarm.ipynb`](notebooks/02_custom_recipe_and_evoswarm.ipynb) — Author a custom `recipe.yaml`, generate a QR+SVD spectrum-matched random control, and scaffold an `evoswarm` + Legion workspace.
+
+---
+
+## Credits & License
+
+Builds on:
+- [`Mad-Deecent/wsp-quantum`](https://github.com/Mad-Deecent/wsp-quantum) (archived experimental notebook & Phase 1–9 results)
+- [`Mad-Deecent/evoswarm`](https://github.com/Mad-Deecent/evoswarm) (OpenEvolve + Hugging Face Legion + sandboxed swarm runner)
+- [Task Arithmetic (`arXiv:2212.04089`)](https://arxiv.org/abs/2212.04089) & [`thomasgauthier/LoRD`](https://github.com/thomasgauthier/LoRD) (post-hoc SVD-to-LoRA extraction)
+- [*Steering Out of the Loop* (`arXiv:2611.38097`)](https://arxiv.org/abs/2611.38097) (independent convergence on termination/looping relief)
+- [OpenEvolve](https://github.com/algorithmicsuperintelligence/openevolve) & [Hugging Face Legion](https://github.com/huggingface/legion)
+
+Licensed under **MITNC-1.0** (`LICENSE`).
