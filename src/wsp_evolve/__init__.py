@@ -11,7 +11,14 @@ from wsp_evolve.core import (
     resolve_device,
     resolve_lora_dtype,
 )
-from wsp_evolve.exporters import CartridgeExporter, get_exporter
+from wsp_evolve.exporters import (
+    CartridgeExporter,
+    GGUFLoRAExporter,
+    MergedCheckpointExporter,
+    PeftLoRAExporter,
+    get_exporter,
+    read_gguf_metadata,
+)
 from wsp_evolve.schema import (
     BaseModelSpec,
     ContrastStats,
@@ -52,5 +59,9 @@ __all__ = [
     "resolve_device",
     "resolve_lora_dtype",
     "CartridgeExporter",
+    "GGUFLoRAExporter",
+    "MergedCheckpointExporter",
+    "PeftLoRAExporter",
     "get_exporter",
+    "read_gguf_metadata",
 ]

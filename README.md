@@ -1,5 +1,9 @@
 # `wsp-evolve`
 
+[![CI](https://github.com/Mad-Deecent/wsp-evolve/actions/workflows/ci.yml/badge.svg)](https://github.com/Mad-Deecent/wsp-evolve/actions/workflows/ci.yml)
+[![Open Quickstart In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Mad-Deecent/wsp-evolve/blob/main/notebooks/01_colab_t4_quickstart.ipynb)
+[![Open Custom Recipe In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Mad-Deecent/wsp-evolve/blob/main/notebooks/02_custom_recipe_and_evoswarm.ipynb)
+
 **Zero-training Weight-Space Programming (WSP) cartridge compiler, declarative recipe registry, and EvoSwarm distillery.**
 
 `wsp-evolve` extracts compact, hot-swappable PEFT/vLLM LoRA cartridges (`9–35 MB`) directly from differences between a base model and one or more RL post-trained donor checkpoints using streaming SVD — **zero gradient descent, zero fine-tuning, `<1.5 GB` host RAM**.
@@ -46,7 +50,15 @@ wsp build qwen2.5-1.5b/simplerl-band0-4 --donor-basis simplerlzoo=./work/bases/s
 wsp build qwen2.5-1.5b/simplerl-band0-4 --donor-basis simplerlzoo=./work/bases/simplerlzoo \
   --out ./work/cartridges/b0_4_rand --randctrl-seed 3407
 
-# 6. Scaffold a 1:1 EvoSwarm + Hugging Face Legion multi-cartridge workspace
+# 6. Export a standalone GGUF v3 LoRA adapter for llama.cpp / Ollama / LM Studio
+wsp build qwen2.5-1.5b/simplerl-band0-4 --donor-basis simplerlzoo=./work/bases/simplerlzoo \
+  --format gguf --out ./work/cartridges/b0_4.gguf
+# llama-server -m Qwen2.5-1.5B-Q4_K_M.gguf --lora ./work/cartridges/b0_4.gguf
+# Ollama Modelfile:
+#   FROM qwen2.5:1.5b
+#   ADAPTER ./work/cartridges/b0_4.gguf
+
+# 7. Scaffold a 1:1 EvoSwarm + Hugging Face Legion multi-cartridge workspace
 wsp init-evoswarm ./my_swarm_ws --recipe r1-distill-qwen-1.5b/oe-tapered-safe-r16
 ```
 
@@ -71,6 +83,7 @@ Instead of redistributing derived weights, `recipes/` stores **declarative ~2 KB
 - **`src/wsp_evolve/arch.py` (`ArchSpec`):** Data-driven taxonomy auto-detected from `config.json` (`qwen2`, `llama`, `gemma2`, `phi3`, `generic_decoder`) + `register_arch()` for custom families.
 - **`src/wsp_evolve/exporters.py` (`CartridgeExporter`):**
   - `peft` (`PeftLoRAExporter`): standard `adapter_config.json` + `adapter_model.safetensors`, zero-padding packed groups (`qkv_proj`, `gate_up_proj`) for fused loaders.
+  - `gguf` (`GGUFLoRAExporter`): pure-Python zero-dependency GGUF v3 LoRA adapter writer (`--format gguf`) for `llama.cpp`, Ollama, and LM Studio, supporting `fp32`/`fp16`/`bf16`, exact GGML dimensions (`ne[0]`, `ne[1]`), `adapter.lora.alpha` scaling, and `llama`-family RoPE row permutation on `q_proj`/`k_proj`.
   - `merged` (`MergedCheckpointExporter`): streaming full-checkpoint merge with **`base_config_sha256` verification** and a **`bf16` ULP-snapping safety block** when relative weight displacement `< 0.2%`.
 - **`src/wsp_evolve/backends.py` (`EvalBackend`):** `VLLMHotSwapBackend` (`/v1/load_lora_adapter`) and in-process `PeftTransformersBackend` (Colab T4 friendly).
 - **`src/wsp_evolve/evoswarm_bridge.py` (`EvoSwarm` + `Legion`):** Generates 1:1 `initial_program.py` + `evaluator.py` + `config.yaml` (plus Stage-2 `T=0.6, k=4` mirage filter) and a **multi-cartridge Legion `spec.yaml`** routing `planner`, `solver`, and `verifier` roles to distinct LoRA cartridges on one shared `vLLM --enable-lora` base model.
@@ -79,8 +92,8 @@ Instead of redistributing derived weights, `recipes/` stores **declarative ~2 KB
 
 ## Notebooks
 
-- [`notebooks/01_colab_t4_quickstart.ipynb`](notebooks/01_colab_t4_quickstart.ipynb) — Run `wsp check`, cache SVD basis, compile a cartridge, and hot-swap in-process on a free Colab T4.
-- [`notebooks/02_custom_recipe_and_evoswarm.ipynb`](notebooks/02_custom_recipe_and_evoswarm.ipynb) — Author a custom `recipe.yaml`, generate a QR+SVD spectrum-matched random control, and scaffold an `evoswarm` + Legion workspace.
+- [`notebooks/01_colab_t4_quickstart.ipynb`](notebooks/01_colab_t4_quickstart.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Mad-Deecent/wsp-evolve/blob/main/notebooks/01_colab_t4_quickstart.ipynb) — Run `wsp check`, cache SVD basis, compile a cartridge, and hot-swap in-process on a free Colab T4.
+- [`notebooks/02_custom_recipe_and_evoswarm.ipynb`](notebooks/02_custom_recipe_and_evoswarm.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Mad-Deecent/wsp-evolve/blob/main/notebooks/02_custom_recipe_and_evoswarm.ipynb) — Author a custom `recipe.yaml`, generate a QR+SVD spectrum-matched random control, and scaffold an `evoswarm` + Legion workspace.
 
 ---
 
