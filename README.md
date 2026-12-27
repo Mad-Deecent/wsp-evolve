@@ -8,6 +8,29 @@
 
 `wsp-evolve` extracts compact, hot-swappable PEFT/vLLM LoRA cartridges (`9–35 MB`) directly from differences between a base model and one or more RL post-trained donor checkpoints using streaming SVD — **zero gradient descent, zero fine-tuning, `<1.5 GB` host RAM**.
 
+## In Plain English
+
+Instead of downloading and running several separate multi-GB checkpoints, load **one** base model once and snap on tiny **`9–35 MB` behavioral "cartridges"** (LoRA adapters) compiled from compatible open RL checkpoints in ~60 seconds — **zero fine-tuning, zero training data needed**. Export the same `~2 KB` YAML recipe to **vLLM**, **PEFT**, **`llama.cpp`**, **Ollama**, or **LM Studio**.
+
+## Will This Help Me?
+
+- **Good fit:**
+  - You run small local models (`1.5B–7B`) on an **8–16 GB consumer GPU** (e.g. RTX 4070), **Apple Silicon**, or a **free Colab T4** and want faster, sharper reasoning or cleaner tool calls without swapping full checkpoints.
+  - You already have a base model plus one or more compatible post-trained/RL donor checkpoints sharing the same tokenizer and embedding interface (checked automatically by `wsp check`).
+  - You want **reproducible, auditable recipes** (`recipe.yaml` + `scorecard.json`) rather than opaque multi-GB fine-tuned weight dumps.
+- **Not a fit:**
+  - It will **not** turn a `1.5B` model into a frontier `70B+` or cloud reasoning model.
+  - It does **not** invent capabilities absent from the donor checkpoints or bridge rotated-ABI teacher distillations (use `wsp check` first to confirm `GREEN` / `YELLOW`).
+  - It is still early-stage research tooling (`v0.1.0`), not a one-click desktop app.
+
+## What Is Verified vs. In Progress
+
+| Capability | Status | Evidence & Remaining Gap |
+| :--- | :---: | :--- |
+| **Single-turn STEM + guardrail + speed lift** (`PEFT` / `vLLM`, `bf16`) | **Verified** | `oe-tapered-safe-r16` (`35.27 MB`, `r=16`): `micro_stem` `+17.32 pp` vs base (`40.55%` vs `23.23%`, `p=5e-5`), `+18.37 pp` vs 3-seed spectrum-matched random control (`p=5e-5`), `-49.1%` GPU wall-clock, `6/6` guardrails PASS (`N=179` locked holdout). |
+| **GGUF v3 LoRA export** (`--format gguf` for `llama.cpp` / Ollama / LM Studio) | **Spec-verified & unit-tested** | Binary format verified against upstream `llama.cpp` (`convert_lora_to_gguf.py` / `src/llama-adapter.cpp`) with roundtrip tests (`fp32`/`fp16`/`bf16`) and `llama` RoPE permutation. **Pending:** end-to-end accuracy parity check on live quantized (`Q4_K_M` / `Q8_0`) base GGUFs. |
+| **Multi-turn role-specialized swarms** (`planner` / `solver` / `verifier` via EvoSwarm + Legion) | **In progress** | Scaffolds cleanly via `wsp init-evoswarm`. **Pending:** equal GPU-seconds benchmark comparing role-routed cartridges against single-cartridge prompt-only roles and a decoding-only loop-steering control (`arXiv:2611.38097`). |
+
 > **Prerequisite:** Bring **1 or more compatible checkpoints** post-trained from the same base model (sharing its embedding/`lm_head` interface and tokenizer). `wsp check` verifies this in ~30 seconds before you spend GPU time. It does *not* invent skills absent from the donors or bridge rotated-ABI teacher distillations.
 
 ---
@@ -73,6 +96,8 @@ Instead of redistributing derived weights, `recipes/` stores **declarative ~2 KB
 | `r1-distill-qwen-1.5b/oe-tapered-safe-r16` | `R1-Distill-Qwen-1.5B` | `35.27 MB` (`r=16`) | Opposing depth ramps (`Nemotron` down, `DLER` up, `DeepScaleR` mid-MLP); `micro_stem` `+17.32 pp` vs base (`p=5e-5`), `-49.1%` GPU wall-clock, `JSON-ToolCall` `75.00%`, `HumanEval` `78.75%` (`N=179` locked holdout) | **PASS** |
 | `r1-distill-qwen-1.5b/balanced-seed-r4` | `R1-Distill-Qwen-1.5B` | `8.85 MB` (`r=4`) | Ultra-compact 2-donor STEM preset (`micro_stem` `40.75%`, tied with `oe-tapered-safe-r16`); `JSON-ToolCall` fell to `56.25%` vs base `66.67%` | Preset only |
 | `qwen2.5-1.5b/simplerl-band0-4` | `Qwen2.5-1.5B` | `r=4` (`0:4`) | Top 4 singular directions recover `84.1%` of `bf16` RL lift (`16.92%` vs `2.69%`, `p=5e-5`; `N=130`); note heavy termination/looping relief (`74.0% → 46.9%` max-token hits) | **PASS** |
+
+*Note on marketplace guardrails vs. Phase 9 research bar:* A **`PASS`** badge above means the recipe clears the **marketplace registry gates** in [`recipes/SCHEMA.md`](recipes/SCHEMA.md) (`0` errors, `p<0.05` vs base & spectrum-matched random control, `6/6` behavioral guardrails, matching recipe SHA). That is distinct from the original `wsp-quantum` **Phase 9 research bar**: on single-turn STEM, `oe-tapered-safe-r16` *tied* the compact `8.85 MB` `r=4` seed (`40.55%` vs `40.75%`, `p=1.0`), winning over the seed instead by rescuing `JSON-ToolCall` (`56.25% → 75.00%`) and cutting solved tokens (`-12.5%`).
 
 *Terminology precision:* `mean_rel_fro` (`||ΔW||_F / ||W||_F`) measures **relative weight displacement** across the matrix (not parameter sparsity), and `mean_stable_rank` (`||ΔW||_F² / ||ΔW||_2²`) measures **spectral concentration / effective rank** (not a literal count of capabilities).
 

@@ -20,4 +20,6 @@ Instead of hosting derived weight binaries (which inherit upstream model license
    - `guardrails_passed == true`
    - `recipe_sha256` matches `recipe.canonical_sha256()`
 
+> **Marketplace gates vs. research acceptance criteria:** Passing the marketplace registry gates above certifies reproducibility, safety guardrails, and statistically significant lift over both the unpatched base model and a spectrum-matched random control. It is intentionally distinct from stricter project-specific research acceptance criteria (for example, `wsp-quantum` Phase 9 evaluated whether a `35 MB` `r=16` candidate beat an earlier `8.85 MB` `r=4` seed on headline single-turn STEM — where `oe-tapered-safe-r16` tied on STEM accuracy while passing all `6/6` guardrails and rescuing `JSON-ToolCall` from `56.25%` to `75.00%`).
+
 Community voting and discussion can live directly on GitHub Pull Requests and Discussions without needing any custom backend database.
