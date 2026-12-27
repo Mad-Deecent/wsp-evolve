@@ -100,7 +100,8 @@ class PeftTransformersBackend:
                 "PeftTransformersBackend requires optional deps: pip install 'wsp-evolve[peft]'"
             ) from exc
 
-        from wsp_evolve.core import resolve_device, resolve_lora_dtype, torch_dtype as _td
+        from wsp_evolve.core import resolve_device, resolve_lora_dtype
+        from wsp_evolve.core import torch_dtype as _td
 
         self._torch = torch
         self._dev = resolve_device(device)
