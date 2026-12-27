@@ -116,15 +116,19 @@ def _cmd_build(args: argparse.Namespace) -> int:
     exporter = get_exporter(args.format)
     export_kwargs: dict[str, object] = {}
     if args.format == "peft":
-        export_kwargs["lora_dtype"] = args.lora_dtype if args.lora_dtype != "auto" else delta.lora_dtype
+        export_dtype = args.lora_dtype if args.lora_dtype != "auto" else delta.lora_dtype
+        export_kwargs["lora_dtype"] = export_dtype
     elif args.format == "merged":
         base_dir = resolve_model_dir(args.base_dir or recipe.base_model.model_id)
+        export_dtype = args.lora_dtype if args.lora_dtype != "auto" else "fp32"
         export_kwargs["base_dir"] = base_dir
-        export_kwargs["out_dtype"] = args.lora_dtype if args.lora_dtype != "auto" else "fp32"
+        export_kwargs["out_dtype"] = export_dtype
         export_kwargs["allow_ulp_loss"] = args.allow_ulp_loss
+    else:
+        export_dtype = delta.lora_dtype
 
     out = exporter.export(delta, args.out, **export_kwargs)
-    print(f"Exported {args.format} cartridge ({delta.name}, r={delta.effective_rank}, dtype={delta.lora_dtype}) -> {out}")
+    print(f"Exported {args.format} cartridge ({delta.name}, r={delta.effective_rank}, dtype={export_dtype}) -> {out}")
     return 0
 
 

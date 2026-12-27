@@ -1,12 +1,19 @@
 """Unit tests for scoring, cluster-level stats, CLI, EvoSwarm scaffolder, and notebooks."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
 
+import torch
+from safetensors.torch import save_file
+
 from wsp_evolve.cli import main as wsp_main
+from wsp_evolve.core import cache_donor_basis
+from wsp_evolve.schema import BaseModelSpec, DonorSpec, RecipeSpec, save_recipe
 from wsp_evolve.scoring import (
     mcnemar_exact,
     paired_problem_permutation_test,
@@ -68,6 +75,47 @@ class TestScoringAndCLI(unittest.TestCase):
                 "legion_multi_cartridge.yaml",
             ):
                 self.assertTrue((out / fn).exists(), msg=f"Missing {fn}")
+
+    def test_cli_build_reports_exported_dtype(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            g = torch.Generator().manual_seed(3)
+            bw = {
+                "model.embed_tokens.weight": torch.randn((16, 16), generator=g) * 0.1,
+                "model.layers.0.self_attn.q_proj.weight": torch.randn((16, 16), generator=g) * 0.1,
+            }
+            dw = {k: v.clone() for k, v in bw.items()}
+            dw["model.layers.0.self_attn.q_proj.weight"] += 0.01 * torch.randn((16, 16), generator=g)
+            for name, weights in (("base", bw), ("donor", dw)):
+                d = root / name
+                d.mkdir()
+                save_file(weights, str(d / "model.safetensors"))
+                (d / "config.json").write_text(json.dumps({"model_type": "qwen2", "num_hidden_layers": 1}), encoding="utf-8")
+            bdir = cache_donor_basis(root / "base", root / "donor", root / "basis", rank=2, device="cpu")
+            rp = root / "recipe.yaml"
+            save_recipe(
+                RecipeSpec(
+                    slug="unit/dtype-log",
+                    title="Dtype log test",
+                    description="Verify CLI logs actual exported dtype",
+                    base_model=BaseModelSpec(model_id=str(root / "base"), arch="qwen2", num_layers=1),
+                    max_rank=2,
+                    donors=[DonorSpec(name="d1", model_id=str(root / "donor"), band_weights={"0:2": 1.0})],
+                ),
+                rp,
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = wsp_main([
+                    "build", str(rp),
+                    "--donor-basis", f"d1={bdir}",
+                    "--format", "peft",
+                    "--lora-dtype", "bf16",
+                    "--device", "cpu",
+                    "--out", str(root / "out"),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn("dtype=bf16", buf.getvalue())
 
     def test_colab_notebooks_valid_nbformat_v4(self):
         nb_dir = REPO_ROOT / "notebooks"
