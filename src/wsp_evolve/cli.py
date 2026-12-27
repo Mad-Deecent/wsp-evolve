@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -51,8 +52,13 @@ def _cmd_cache_basis(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_list_recipes(_: argparse.Namespace) -> int:
-    entries = list_catalog_recipes()
+def _resolve_catalog(args: argparse.Namespace) -> str | None:
+    raw = getattr(args, "catalog", "") or os.environ.get("WSP_CATALOG", "")
+    return raw.strip() or None
+
+
+def _cmd_list_recipes(args: argparse.Namespace) -> int:
+    entries = list_catalog_recipes(catalog=_resolve_catalog(args))
     if not entries:
         print("No bundled recipes found.")
         return 0
@@ -62,7 +68,7 @@ def _cmd_list_recipes(_: argparse.Namespace) -> int:
         if e.scorecard is None:
             gate = "unscored"
         else:
-            fails = e.scorecard.verify_marketplace_gates(e.recipe)
+            fails = e.scorecard.verify_scorecard_gates(e.recipe)
             gate = "PASS" if not fails else "PRESET"
         print(f"{e.slug:44s} {e.recipe.max_rank:4d} {len(e.recipe.donors):6d} {gate:>10s}")
     return 0
@@ -72,14 +78,15 @@ def _cmd_validate_recipe(args: argparse.Namespace) -> int:
     recipe, sc, failures = validate_recipe_bundle(
         args.recipe,
         scorecard_path=args.scorecard,
-        require_marketplace_gates=args.require_marketplace_gates,
+        require_scorecard_gates=args.require_scorecard_gates,
+        catalog=_resolve_catalog(args),
     )
     print(f"Schema OK: {recipe.slug} (sha256={recipe.canonical_sha256()[:12]}, donors={len(recipe.donors)}, max_rank={recipe.max_rank})")
     if sc is not None:
         if failures:
-            print(f"Marketplace gates: NOT MET ({'; '.join(failures)})")
+            print(f"Scorecard gates: NOT MET ({'; '.join(failures)})")
         else:
-            print("Marketplace gates: PASS")
+            print("Scorecard gates: PASS")
     return 0
 
 
@@ -94,7 +101,7 @@ def _parse_donor_basis_args(items: list[str] | None) -> dict[str, Path]:
 
 
 def _cmd_build(args: argparse.Namespace) -> int:
-    entry = resolve_recipe_ref(args.recipe)
+    entry = resolve_recipe_ref(args.recipe, catalog=_resolve_catalog(args))
     recipe = entry.recipe
     donor_bases = _parse_donor_basis_args(args.donor_basis)
 
@@ -140,7 +147,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
 
 
 def _cmd_init_evoswarm(args: argparse.Namespace) -> int:
-    entry = resolve_recipe_ref(args.recipe)
+    entry = resolve_recipe_ref(args.recipe, catalog=_resolve_catalog(args))
     out = scaffold_evoswarm_project(args.out_dir, entry.recipe, vllm_url=args.vllm_url)
     print(f"Scaffolded EvoSwarm + Legion multi-cartridge workspace -> {out}")
     return 0
@@ -167,17 +174,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_cb.add_argument("--force", action="store_true")
     p_cb.set_defaults(func=_cmd_cache_basis)
 
-    p_ls = sub.add_parser("list-recipes", help="List bundled curated recipes.")
+    _catalog_help = (
+        "Catalog source: bundled default, local dir/catalog.json, "
+        "github:owner/repo[@ref][:subdir], or http(s):// URL (env: WSP_CATALOG)."
+    )
+
+    p_ls = sub.add_parser("list-recipes", help="List recipes from a catalog (defaults to bundled recipes/).")
+    p_ls.add_argument("--catalog", default="", help=_catalog_help)
     p_ls.set_defaults(func=_cmd_list_recipes)
 
     p_val = sub.add_parser("validate-recipe", help="Validate recipe YAML and optional scorecard JSON.")
-    p_val.add_argument("recipe")
+    p_val.add_argument("recipe", help="Recipe slug, local path, or http(s):// URL.")
+    p_val.add_argument("--catalog", default="", help=_catalog_help)
     p_val.add_argument("--scorecard", default=None)
-    p_val.add_argument("--require-marketplace-gates", action="store_true")
+    p_val.add_argument(
+        "--require-scorecard-gates",
+        action="store_true",
+        help="Fail unless scorecard.json passes all catalog scorecard gates.",
+    )
     p_val.set_defaults(func=_cmd_validate_recipe)
 
-    p_bld = sub.add_parser("build", help="Compile a recipe into a PEFT LoRA or merged checkpoint.")
-    p_bld.add_argument("recipe", help="Bundled recipe slug or path to recipe.yaml.")
+    p_bld = sub.add_parser("build", help="Compile a recipe into a PEFT LoRA, GGUF LoRA, or merged checkpoint.")
+    p_bld.add_argument("recipe", help="Recipe slug, local path, or http(s):// URL.")
+    p_bld.add_argument("--catalog", default="", help=_catalog_help)
     p_bld.add_argument("--out", required=True)
     p_bld.add_argument("--donor-basis", action="append", help="Mapping name=basis_dir (repeatable).")
     p_bld.add_argument("--bases-dir", default="", help="Directory to auto-match donor basis subdirectories.")
@@ -201,6 +220,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_evo = sub.add_parser("init-evoswarm", help="Scaffold a 1:1 EvoSwarm + Legion multi-cartridge project.")
     p_evo.add_argument("out_dir")
     p_evo.add_argument("--recipe", default="r1-distill-qwen-1.5b/oe-tapered-safe-r16")
+    p_evo.add_argument("--catalog", default="", help=_catalog_help)
     p_evo.add_argument("--vllm-url", default="http://localhost:8000/v1")
     p_evo.set_defaults(func=_cmd_init_evoswarm)
     return ap
