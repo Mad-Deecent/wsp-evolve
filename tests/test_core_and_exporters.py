@@ -7,11 +7,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from wsp_evolve.arch import GENERIC_DECODER_SPEC, LLAMA_SPEC
 from wsp_evolve.core import (
+    CompiledDelta,
     cache_donor_basis,
     check_compatibility,
     compile_delta,
@@ -19,7 +22,7 @@ from wsp_evolve.core import (
     generate_spectrum_matched_randctrl,
     resolve_lora_dtype,
 )
-from wsp_evolve.exporters import get_exporter
+from wsp_evolve.exporters import get_exporter, read_gguf_metadata
 from wsp_evolve.schema import BaseModelSpec, DonorSpec, RecipeSpec
 
 
@@ -159,6 +162,201 @@ class TestCoreAndExporters(unittest.TestCase):
             with safe_open(str(merged_dir / "model.safetensors"), framework="pt", device="cpu") as f:
                 wq_m = f.get_tensor("model.layers.0.self_attn.q_proj.weight")
             self.assertTrue(torch.allclose(wq_m, dw["model.layers.0.self_attn.q_proj.weight"], atol=1e-5))
+
+    def test_gguf_exporter_qwen2_dtypes_and_binary_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bw = _base_weights(10)
+            base_dir = _make_synthetic_ckpt(root / "base", bw)
+
+            dw = {k: v.clone() for k, v in bw.items()}
+            g = torch.Generator().manual_seed(33)
+            dq = torch.randn((32, 2), generator=g) @ torch.randn((2, 32), generator=g) * 0.01
+            dd = torch.randn((32, 2), generator=g) @ torch.randn((2, 48), generator=g) * 0.01
+            dw["model.layers.0.self_attn.q_proj.weight"] += dq
+            dw["model.layers.0.mlp.down_proj.weight"] += dd
+            donor_dir = _make_synthetic_ckpt(root / "donor", dw)
+
+            basis_dir = cache_donor_basis(base_dir, donor_dir, root / "basis", rank=4, device="cpu")
+            recipe = RecipeSpec(
+                slug="unit/test-gguf",
+                title="Test GGUF",
+                description="Unit test GGUF LoRA roundtrip",
+                base_model=BaseModelSpec(model_id=str(base_dir), arch="qwen2", num_layers=2),
+                max_rank=4,
+                donors=[DonorSpec(name="d1", model_id=str(donor_dir), band_weights={"0:2": 1.0})],
+            )
+            delta = compile_delta(recipe, {"d1": basis_dir}, device="cpu")
+            r_pad = delta.effective_rank
+
+            def _read_tensor(path: Path, meta: dict, tname: str) -> torch.Tensor:
+                tinfo = next(t for t in meta["tensors"] if t["name"] == tname)
+                ne0, ne1 = tinfo["dims"]
+                gt = tinfo["ggml_type"]
+                n_elems = ne0 * ne1
+                with path.open("rb") as fh:
+                    fh.seek(meta["data_offset"] + tinfo["offset"])
+                    if gt == 0:
+                        arr = np.frombuffer(fh.read(n_elems * 4), dtype="<f4").copy()
+                        return torch.from_numpy(arr).reshape(ne1, ne0).float()
+                    if gt == 1:
+                        arr = np.frombuffer(fh.read(n_elems * 2), dtype="<f2").copy()
+                        return torch.from_numpy(arr).reshape(ne1, ne0).float()
+                    if gt == 30:
+                        arr = np.frombuffer(fh.read(n_elems * 2), dtype="<u2").copy()
+                        return torch.from_numpy(arr).view(torch.bfloat16).reshape(ne1, ne0).float()
+                raise AssertionError(f"Unexpected ggml_type {gt}")
+
+            cases = [
+                ("fp32", 0, 0, 1e-5, root / "out_fp32"),  # directory target
+                ("fp16", 1, 1, 1e-3, root / "cartridge_fp16.gguf"),  # explicit .gguf file target
+                ("bf16", 30, 32, 2e-3, root / "cartridge_bf16.gguf"),
+            ]
+            for dt_name, exp_ggml_type, exp_file_type, atol, out_target in cases:
+                gguf_path = get_exporter("gguf").export(delta, out_target, lora_dtype=dt_name)
+                self.assertTrue(gguf_path.exists())
+                if out_target.suffix == ".gguf":
+                    self.assertEqual(gguf_path, out_target)
+                else:
+                    self.assertEqual(gguf_path, out_target / "adapter_model.gguf")
+                    self.assertTrue((out_target / "wsp_metadata.json").exists())
+
+                meta = read_gguf_metadata(gguf_path)
+                self.assertEqual(meta["magic"], "GGUF")
+                self.assertEqual(meta["version"], 3)
+                self.assertEqual(meta["data_offset"] % 32, 0)
+                kv = meta["kv"]
+                self.assertEqual(kv["general.type"], "adapter")
+                self.assertEqual(kv["general.architecture"], "qwen2")
+                self.assertEqual(kv["adapter.type"], "lora")
+                self.assertEqual(kv["adapter.lora.alpha"], float(r_pad))
+                self.assertEqual(kv["general.file_type"], exp_file_type)
+
+                by_name = {t["name"]: t for t in meta["tensors"]}
+                # No zero-padded packed siblings for GGUF
+                self.assertEqual(
+                    sorted(by_name),
+                    [
+                        "blk.0.attn_q.weight.lora_a",
+                        "blk.0.attn_q.weight.lora_b",
+                        "blk.0.ffn_down.weight.lora_a",
+                        "blk.0.ffn_down.weight.lora_b",
+                    ],
+                )
+                for base_name, ref_delta in (
+                    ("blk.0.attn_q.weight", dq),
+                    ("blk.0.ffn_down.weight", dd),
+                ):
+                    ta = by_name[f"{base_name}.lora_a"]
+                    tb = by_name[f"{base_name}.lora_b"]
+                    self.assertEqual(ta["ggml_type"], exp_ggml_type)
+                    self.assertEqual(tb["ggml_type"], exp_ggml_type)
+                    self.assertEqual(ta["offset"] % 32, 0)
+                    self.assertEqual(tb["offset"] % 32, 0)
+                    out_f, in_f = ref_delta.shape
+                    self.assertEqual(ta["dims"], [in_f, r_pad])
+                    self.assertEqual(tb["dims"], [r_pad, out_f])
+                    self.assertEqual(ta["dims"][1], tb["dims"][0])
+                    a_mat = _read_tensor(gguf_path, meta, f"{base_name}.lora_a")
+                    b_mat = _read_tensor(gguf_path, meta, f"{base_name}.lora_b")
+                    self.assertTrue(torch.allclose(b_mat @ a_mat, ref_delta, atol=atol), msg=f"Mismatch for {dt_name} {base_name}")
+
+    def test_gguf_exporter_llama_rope_permute_and_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            g = torch.Generator().manual_seed(99)
+            r = 2
+            # n_head=4 (head_dim=8 => q_proj out=32), n_head_kv=2 (head_dim=8 => k/v_proj out=16)
+            factors = {
+                "model.layers.0.self_attn.q_proj.weight": (torch.randn((32, r), generator=g), torch.randn((r, 32), generator=g)),
+                "model.layers.0.self_attn.k_proj.weight": (torch.randn((16, r), generator=g), torch.randn((r, 32), generator=g)),
+                "model.layers.0.self_attn.v_proj.weight": (torch.randn((16, r), generator=g), torch.randn((r, 32), generator=g)),
+                "model.layers.0.mlp.down_proj.weight": (torch.randn((32, r), generator=g), torch.randn((r, 48), generator=g)),
+            }
+            llama_delta = CompiledDelta(
+                name="llama-test",
+                arch=LLAMA_SPEC,
+                base_config_sha256="",
+                lora_dtype="fp32",
+                effective_rank=r,
+                factors=factors,
+                per_tensor_norms={},
+                metadata={},
+            )
+
+            # Must refuse llama with q_proj/k_proj when head counts are missing
+            with self.assertRaises(ValueError):
+                get_exporter("gguf").export(llama_delta, root / "no_heads.gguf", lora_dtype="fp32")
+
+            llama_base = root / "llama_base"
+            llama_base.mkdir()
+            (llama_base / "config.json").write_text(
+                json.dumps({"model_type": "llama", "num_attention_heads": 4, "num_key_value_heads": 2}),
+                encoding="utf-8",
+            )
+            gguf_path = get_exporter("gguf").export(
+                llama_delta, root / "llama_ok.gguf", lora_dtype="fp32", base_dir=llama_base
+            )
+            meta = read_gguf_metadata(gguf_path)
+            self.assertEqual(meta["kv"]["general.architecture"], "llama")
+
+            def _read_f32(tname: str) -> torch.Tensor:
+                tinfo = next(t for t in meta["tensors"] if t["name"] == tname)
+                ne0, ne1 = tinfo["dims"]
+                with gguf_path.open("rb") as fh:
+                    fh.seek(meta["data_offset"] + tinfo["offset"])
+                    arr = np.frombuffer(fh.read(ne0 * ne1 * 4), dtype="<f4").copy()
+                return torch.from_numpy(arr).reshape(ne1, ne0).float()
+
+            def _ref_permute(b: torch.Tensor, n_heads: int) -> torch.Tensor:
+                return b.reshape(n_heads, 2, b.shape[0] // n_heads // 2, b.shape[1]).swapaxes(1, 2).reshape(b.shape)
+
+            self.assertTrue(
+                torch.allclose(
+                    _read_f32("blk.0.attn_q.weight.lora_b"),
+                    _ref_permute(factors["model.layers.0.self_attn.q_proj.weight"][0], 4),
+                    atol=1e-6,
+                )
+            )
+            self.assertTrue(
+                torch.allclose(
+                    _read_f32("blk.0.attn_k.weight.lora_b"),
+                    _ref_permute(factors["model.layers.0.self_attn.k_proj.weight"][0], 2),
+                    atol=1e-6,
+                )
+            )
+            self.assertTrue(
+                torch.allclose(
+                    _read_f32("blk.0.attn_v.weight.lora_b"),
+                    factors["model.layers.0.self_attn.v_proj.weight"][0],
+                    atol=1e-6,
+                )
+            )
+            self.assertTrue(
+                torch.allclose(
+                    _read_f32("blk.0.ffn_down.weight.lora_b"),
+                    factors["model.layers.0.mlp.down_proj.weight"][0],
+                    atol=1e-6,
+                )
+            )
+
+            # generic_decoder must require explicit arch_name
+            generic_delta = CompiledDelta(
+                name="generic-test",
+                arch=GENERIC_DECODER_SPEC,
+                base_config_sha256="",
+                lora_dtype="fp32",
+                effective_rank=r,
+                factors={"model.layers.0.mlp.down_proj.weight": factors["model.layers.0.mlp.down_proj.weight"]},
+                per_tensor_norms={},
+                metadata={},
+            )
+            with self.assertRaises(ValueError):
+                get_exporter("gguf").export(generic_delta, root / "gen_fail.gguf", lora_dtype="fp32")
+            gen_ok = get_exporter("gguf").export(
+                generic_delta, root / "gen_ok.gguf", lora_dtype="fp32", arch_name="qwen2"
+            )
+            self.assertEqual(read_gguf_metadata(gen_ok)["kv"]["general.architecture"], "qwen2")
 
 
 if __name__ == "__main__":

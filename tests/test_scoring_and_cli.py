@@ -13,6 +13,7 @@ from safetensors.torch import save_file
 
 from wsp_evolve.cli import main as wsp_main
 from wsp_evolve.core import cache_donor_basis
+from wsp_evolve.exporters import read_gguf_metadata
 from wsp_evolve.schema import BaseModelSpec, DonorSpec, RecipeSpec, save_recipe
 from wsp_evolve.scoring import (
     mcnemar_exact,
@@ -128,6 +129,64 @@ class TestScoringAndCLI(unittest.TestCase):
             for cell in data["cells"]:
                 self.assertIn(cell["cell_type"], ("markdown", "code"))
                 self.assertIsInstance(cell["source"], list)
+
+    def test_cli_build_gguf_and_readme_colab_badges(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            g = torch.Generator().manual_seed(11)
+            bw = {
+                "model.embed_tokens.weight": torch.randn((16, 16), generator=g) * 0.1,
+                "model.layers.0.self_attn.q_proj.weight": torch.randn((16, 16), generator=g) * 0.1,
+            }
+            dw = {k: v.clone() for k, v in bw.items()}
+            dw["model.layers.0.self_attn.q_proj.weight"] += 0.01 * torch.randn((16, 16), generator=g)
+            for name, weights in (("base", bw), ("donor", dw)):
+                d = root / name
+                d.mkdir()
+                save_file(weights, str(d / "model.safetensors"))
+                (d / "config.json").write_text(
+                    json.dumps({"model_type": "qwen2", "num_hidden_layers": 1}), encoding="utf-8"
+                )
+            bdir = cache_donor_basis(root / "base", root / "donor", root / "basis", rank=2, device="cpu")
+            rp = root / "recipe.yaml"
+            save_recipe(
+                RecipeSpec(
+                    slug="unit/gguf-cli",
+                    title="GGUF CLI test",
+                    description="Verify CLI --format gguf export",
+                    base_model=BaseModelSpec(model_id=str(root / "base"), arch="qwen2", num_layers=1),
+                    max_rank=2,
+                    donors=[DonorSpec(name="d1", model_id=str(root / "donor"), band_weights={"0:2": 1.0})],
+                ),
+                rp,
+            )
+            out_gguf = root / "cartridge.gguf"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = wsp_main([
+                    "build", str(rp),
+                    "--donor-basis", f"d1={bdir}",
+                    "--format", "gguf",
+                    "--lora-dtype", "fp16",
+                    "--device", "cpu",
+                    "--out", str(out_gguf),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_gguf.exists())
+            out_txt = buf.getvalue()
+            self.assertIn("Exported gguf cartridge", out_txt)
+            self.assertIn("dtype=fp16", out_txt)
+            meta = read_gguf_metadata(out_gguf)
+            self.assertEqual(meta["kv"]["general.type"], "adapter")
+            self.assertEqual(meta["kv"]["general.architecture"], "qwen2")
+            self.assertEqual(meta["kv"]["adapter.type"], "lora")
+
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        for nb_name in ("01_colab_t4_quickstart.ipynb", "02_custom_recipe_and_evoswarm.ipynb"):
+            self.assertIn(
+                f"https://colab.research.google.com/github/Mad-Deecent/wsp-evolve/blob/main/notebooks/{nb_name}",
+                readme,
+            )
 
 
 if __name__ == "__main__":

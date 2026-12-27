@@ -124,6 +124,13 @@ def _cmd_build(args: argparse.Namespace) -> int:
         export_kwargs["base_dir"] = base_dir
         export_kwargs["out_dtype"] = export_dtype
         export_kwargs["allow_ulp_loss"] = args.allow_ulp_loss
+    elif args.format == "gguf":
+        export_dtype = args.lora_dtype if args.lora_dtype != "auto" else delta.lora_dtype
+        export_kwargs["lora_dtype"] = export_dtype
+        if args.gguf_arch:
+            export_kwargs["arch_name"] = args.gguf_arch
+        if args.base_dir:
+            export_kwargs["base_dir"] = resolve_model_dir(args.base_dir)
     else:
         export_dtype = delta.lora_dtype
 
@@ -174,8 +181,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_bld.add_argument("--out", required=True)
     p_bld.add_argument("--donor-basis", action="append", help="Mapping name=basis_dir (repeatable).")
     p_bld.add_argument("--bases-dir", default="", help="Directory to auto-match donor basis subdirectories.")
-    p_bld.add_argument("--format", choices=("peft", "merged"), default="peft")
-    p_bld.add_argument("--base-dir", default="", help="Required only for --format merged if not local.")
+    p_bld.add_argument("--format", choices=("peft", "merged", "gguf"), default="peft")
+    p_bld.add_argument(
+        "--base-dir",
+        default="",
+        help="Base model directory (required for --format merged if not local, and for --format gguf on llama-family RoPE permutation).",
+    )
+    p_bld.add_argument(
+        "--gguf-arch",
+        default="",
+        help="Optional llama.cpp architecture override for --format gguf (e.g. qwen2, llama, gemma2, phi3).",
+    )
     p_bld.add_argument("--lora-dtype", choices=("auto", "fp16", "bf16", "fp32"), default="auto")
     p_bld.add_argument("--device", default="auto")
     p_bld.add_argument("--randctrl-seed", type=int, default=None)
