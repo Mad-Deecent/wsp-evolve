@@ -202,6 +202,23 @@ class TestScoringAndCLI(unittest.TestCase):
                 readme,
             )
 
+    def test_readme_svg_assets_valid_xml(self):
+        import xml.etree.ElementTree as ET
+
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        for rel in (
+            "docs/assets/how_wsp_works.svg",
+            "docs/assets/architecture_multi_cartridge.svg",
+        ):
+            self.assertIn(rel, readme)
+            svg_path = REPO_ROOT / rel
+            self.assertTrue(svg_path.exists(), msg=f"Missing SVG asset {svg_path}")
+            raw = svg_path.read_text(encoding="utf-8")
+            self.assertNotIn("<script", raw.lower())
+            root = ET.fromstring(raw)
+            self.assertTrue(root.tag.endswith("svg"))
+            self.assertTrue(root.attrib.get("viewBox"))
+
 
 if __name__ == "__main__":
     unittest.main()

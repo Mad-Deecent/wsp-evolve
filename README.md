@@ -12,6 +12,8 @@
 
 Instead of downloading and running several separate multi-GB checkpoints, load **one** base model once and snap on tiny **`9–35 MB` behavioral "cartridges"** (LoRA adapters) compiled from compatible open RL checkpoints in ~60 seconds — **zero fine-tuning, zero training data needed**. Export the same `~2 KB` YAML recipe to **vLLM**, **PEFT**, **`llama.cpp`**, **Ollama**, or **LM Studio**.
 
+![How wsp-evolve works: zero-training behavioral cartridges](docs/assets/how_wsp_works.svg)
+
 ## Will This Help Me?
 
 - **Good fit:**
@@ -106,6 +108,8 @@ Instead of redistributing derived weights, `recipes/` stores **declarative ~2 KB
 ---
 
 ## Architecture (4 Deep-Module Seams)
+
+![wsp-evolve multi-cartridge architecture and 4 deep-module seams](docs/assets/architecture_multi_cartridge.svg)
 
 - **`src/wsp_evolve/arch.py` (`ArchSpec`):** Data-driven taxonomy auto-detected from `config.json` (`qwen2`, `llama`, `gemma2`, `phi3`, `generic_decoder`) + `register_arch()` for custom families.
 - **`src/wsp_evolve/exporters.py` (`CartridgeExporter`):**
