@@ -240,9 +240,6 @@ class ScorecardSpec(BaseModel):
             )
         return failures
 
-    # Backward-compatible alias; prefer verify_scorecard_gates.
-    verify_marketplace_gates = verify_scorecard_gates
-
 
 def load_recipe(path: Path | str) -> RecipeSpec:
     p = Path(path)

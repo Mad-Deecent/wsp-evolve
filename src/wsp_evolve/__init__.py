@@ -1,5 +1,12 @@
-"""wsp-evolve: Zero-training Weight-Space Programming (WSP) cartridge compiler & registry."""
+"""wsp-evolve: Zero-training Weight-Space Programming (WSP) cartridge compiler & catalog."""
 from wsp_evolve.arch import ArchSpec, TensorInfo, classify_tensor, register_arch, resolve_arch
+from wsp_evolve.catalog import (
+    CatalogEntry,
+    CatalogSource,
+    list_catalog_recipes,
+    resolve_recipe_ref,
+    validate_recipe_bundle,
+)
 from wsp_evolve.core import (
     CompatibilityReport,
     CompiledDelta,
@@ -58,6 +65,11 @@ __all__ = [
     "generate_spectrum_matched_randctrl",
     "resolve_device",
     "resolve_lora_dtype",
+    "CatalogEntry",
+    "CatalogSource",
+    "list_catalog_recipes",
+    "resolve_recipe_ref",
+    "validate_recipe_bundle",
     "CartridgeExporter",
     "GGUFLoRAExporter",
     "MergedCheckpointExporter",

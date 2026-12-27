@@ -4,7 +4,7 @@
 [![Open Quickstart In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Mad-Deecent/wsp-evolve/blob/main/notebooks/01_colab_t4_quickstart.ipynb)
 [![Open Custom Recipe In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Mad-Deecent/wsp-evolve/blob/main/notebooks/02_custom_recipe_and_evoswarm.ipynb)
 
-**Zero-training Weight-Space Programming (WSP) cartridge compiler, declarative recipe registry, and EvoSwarm distillery.**
+**Zero-training Weight-Space Programming (WSP) cartridge compiler, declarative recipe catalog, and EvoSwarm distillery.**
 
 `wsp-evolve` extracts compact, hot-swappable PEFT/vLLM LoRA cartridges (`9–35 MB`) directly from differences between a base model and one or more RL post-trained donor checkpoints using streaming SVD — **zero gradient descent, zero fine-tuning, `<1.5 GB` host RAM**.
 
@@ -59,11 +59,13 @@ uv pip install -e ".[peft,hub,dev]"
 # 1. Pre-flight ABI & spectral-concentration gate (GREEN / YELLOW / RED)
 wsp check Qwen/Qwen2.5-1.5B hkust-nlp/Qwen-2.5-1.5B-SimpleRL-Zoo
 
-# 2. Browse curated recipes
+# 2. Browse curated recipes (bundled default, local dir, GitHub repo, or HTTPS URL)
 wsp list-recipes
+wsp list-recipes --catalog github:Mad-Deecent/wsp-evolve
 
 # 3. Validate a recipe & its catalog scorecard gates
 wsp validate-recipe r1-distill-qwen-1.5b/oe-tapered-safe-r16 --require-scorecard-gates
+wsp validate-recipe https://raw.githubusercontent.com/Mad-Deecent/wsp-evolve/main/recipes/qwen2.5-1.5b/simplerl-band0-4/recipe.yaml --require-scorecard-gates
 
 # 4. Cache a donor's top-64 SVD basis (streaming) & compile a PEFT/vLLM cartridge
 wsp cache-basis --base Qwen/Qwen2.5-1.5B --donor hkust-nlp/Qwen-2.5-1.5B-SimpleRL-Zoo --out ./work/bases/simplerlzoo
@@ -89,7 +91,7 @@ wsp init-evoswarm ./my_swarm_ws --recipe r1-distill-qwen-1.5b/oe-tapered-safe-r1
 
 ## Curated Recipe Catalog (`recipes/`)
 
-Instead of redistributing derived weights, `recipes/` stores **declarative ~2 KB YAML recipes** (`wsp-recipe/v1`) paired with verified **`scorecard.json`** files (`wsp-scorecard/v1`). See [`recipes/SCHEMA.md`](recipes/SCHEMA.md) for the PR submission & promotion checklist.
+Instead of redistributing derived weights, `recipes/` stores **declarative ~2 KB YAML recipes** (`wsp-recipe/v1`) paired with verified **`scorecard.json`** files (`wsp-scorecard/v1`) and a static **`catalog.json`** index (`wsp-catalog/v1`). No central server is required: point `--catalog` (or `WSP_CATALOG`) at any local directory, `github:owner/repo[@ref][:subdir]`, or static HTTPS URL. See [`recipes/SCHEMA.md`](recipes/SCHEMA.md) for the catalog index format and PR submission checklist.
 
 | Slug | Base | Size / Rank | Key Holdout / Eval Result | Guardrails |
 | --- | --- | :---: | :--- | :---: |
@@ -97,7 +99,7 @@ Instead of redistributing derived weights, `recipes/` stores **declarative ~2 KB
 | `r1-distill-qwen-1.5b/balanced-seed-r4` | `R1-Distill-Qwen-1.5B` | `8.85 MB` (`r=4`) | Ultra-compact 2-donor STEM preset (`micro_stem` `40.75%`, tied with `oe-tapered-safe-r16`); `JSON-ToolCall` fell to `56.25%` vs base `66.67%` | Preset only |
 | `qwen2.5-1.5b/simplerl-band0-4` | `Qwen2.5-1.5B` | `r=4` (`0:4`) | Top 4 singular directions recover `84.1%` of `bf16` RL lift (`16.92%` vs `2.69%`, `p=5e-5`; `N=130`); note heavy termination/looping relief (`74.0% → 46.9%` max-token hits) | **PASS** |
 
-*Note on catalog scorecard gates vs. Phase 9 research bar:* `recipes/` is a **local, git-tracked catalog** in this repository today (any broader community marketplace is a future roadmap item). A **`PASS`** badge above means the recipe clears the **catalog scorecard gates** in [`recipes/SCHEMA.md`](recipes/SCHEMA.md) (`0` errors, `p<0.05` vs base & spectrum-matched random control, `6/6` behavioral guardrails, matching recipe SHA). That is distinct from the original `wsp-quantum` **Phase 9 research bar**: on single-turn STEM, `oe-tapered-safe-r16` *tied* the compact `8.85 MB` `r=4` seed (`40.55%` vs `40.75%`, `p=1.0`), winning over the seed instead by rescuing `JSON-ToolCall` (`56.25% → 75.00%`) and cutting solved tokens (`-12.5%`).
+*Note on catalog scorecard gates vs. Phase 9 research bar:* `recipes/` is the **default bundled catalog** in this repository; users can point `--catalog` at any local folder, GitHub repo, or static HTTPS URL. A **`PASS`** badge above means the recipe clears the **catalog scorecard gates** in [`recipes/SCHEMA.md`](recipes/SCHEMA.md) (`0` errors, `p<0.05` vs base & spectrum-matched random control, `6/6` behavioral guardrails, matching recipe SHA). That is distinct from the original `wsp-quantum` **Phase 9 research bar**: on single-turn STEM, `oe-tapered-safe-r16` *tied* the compact `8.85 MB` `r=4` seed (`40.55%` vs `40.75%`, `p=1.0`), winning over the seed instead by rescuing `JSON-ToolCall` (`56.25% → 75.00%`) and cutting solved tokens (`-12.5%`).
 
 *Terminology precision:* `mean_rel_fro` (`||ΔW||_F / ||W||_F`) measures **relative weight displacement** across the matrix (not parameter sparsity), and `mean_stable_rank` (`||ΔW||_F² / ||ΔW||_2²`) measures **spectral concentration / effective rank** (not a literal count of capabilities).
 

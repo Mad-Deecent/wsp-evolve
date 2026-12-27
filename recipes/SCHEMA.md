@@ -8,9 +8,36 @@ Instead of hosting derived weight binaries (which inherit upstream model license
 | :--- | :--- |
 | **Recipe** | Declarative `~2 KB` YAML (`wsp-recipe/v1`) specifying base model, donor checkpoints, SVD rank bands, and layer/module weighting profiles. |
 | **Scorecard** | Evaluation record (`wsp-scorecard/v1`, `scorecard.json`) binding benchmark metrics, guardrails, and paired stats to a recipe's canonical SHA-256. |
-| **Catalog** | The local, git-tracked collection of curated recipes under `recipes/` in this repository today. *(A hosted community marketplace is a future roadmap item — not implemented yet.)* |
+| **Catalog** | A pluggable collection of recipes (`bundled` default under `recipes/`, local directory/`catalog.json`, `github:owner/repo[@ref][:subdir]`, or static `http(s)://` URL). No central backend required. |
 | **Scorecard Gates** | The automated pass/fail checklist verified by `wsp validate-recipe --require-scorecard-gates` (zero errors, `p<0.05` vs base & random control, `guardrails_passed == true`, matching recipe SHA). |
 | **Cartridge** | A compiled, hot-swappable adapter binary (`PEFT` LoRA, `GGUF` v3 LoRA, or merged checkpoint) produced by `wsp build` from a Recipe. |
+
+## Pluggable Catalog Sources (`--catalog` / `WSP_CATALOG`)
+
+`wsp list-recipes`, `wsp validate-recipe`, `wsp build`, and `wsp init-evoswarm` all accept `--catalog` (or env var `WSP_CATALOG`):
+
+| Source | Example | Behavior |
+| :--- | :--- | :--- |
+| Default (bundled) | *(omitted)* | Reads `recipes/` bundled with `wsp-evolve` (100% offline). |
+| Local directory / index | `--catalog ./my_recipes` or `--catalog ./catalog.json` | Scans `**/recipe.yaml` or loads a `wsp-catalog/v1` index. |
+| GitHub repository | `--catalog github:owner/repo[@ref][:subdir]` | Fetches `catalog.json` (or `<slug>/recipe.yaml` directly) via `raw.githubusercontent.com`. Default `ref=main`, `subdir=recipes`. |
+| Static HTTPS URL | `--catalog https://example.org/catalog.json` | Fetches JSON index or single `recipe.yaml` + optional sibling `scorecard.json`. |
+
+### Catalog Index Format (`catalog.json`, `wsp-catalog/v1`)
+
+```json
+{
+  "schema_version": "wsp-catalog/v1",
+  "name": "my-wsp-catalog",
+  "recipes": [
+    {
+      "slug": "qwen2.5-1.5b/simplerl-band0-4",
+      "recipe": "qwen2.5-1.5b/simplerl-band0-4/recipe.yaml",
+      "scorecard": "qwen2.5-1.5b/simplerl-band0-4/scorecard.json"
+    }
+  ]
+}
+```
 
 ## Submitting a Recipe to the Local Catalog (PR Checklist)
 

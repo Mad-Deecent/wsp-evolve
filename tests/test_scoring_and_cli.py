@@ -4,9 +4,11 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import torch
 from safetensors.torch import save_file
@@ -60,13 +62,21 @@ class TestScoringAndCLI(unittest.TestCase):
             0,
         )
         self.assertEqual(
-            wsp_main(["validate-recipe", "r1-distill-qwen-1.5b/oe-tapered-safe-r16", "--require-marketplace-gates"]),
-            0,
-        )
-        self.assertEqual(
             wsp_main(["validate-recipe", "r1-distill-qwen-1.5b/balanced-seed-r4", "--require-scorecard-gates"]),
             1,
         )
+        # Verify --catalog local dir & WSP_CATALOG env var routing
+        recipes_dir = REPO_ROOT / "recipes"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc_cat = wsp_main(["list-recipes", "--catalog", str(recipes_dir)])
+        self.assertEqual(rc_cat, 0)
+        self.assertIn("r1-distill-qwen-1.5b/oe-tapered-safe-r16", buf.getvalue())
+        with mock.patch.dict(os.environ, {"WSP_CATALOG": str(recipes_dir)}):
+            self.assertEqual(
+                wsp_main(["validate-recipe", "qwen2.5-1.5b/simplerl-band0-4", "--require-scorecard-gates"]),
+                0,
+            )
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "ws"
             rc = wsp_main(["init-evoswarm", str(out), "--recipe", "r1-distill-qwen-1.5b/oe-tapered-safe-r16"])
