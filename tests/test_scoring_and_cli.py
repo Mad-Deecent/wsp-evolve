@@ -56,11 +56,15 @@ class TestScoringAndCLI(unittest.TestCase):
     def test_cli_list_validate_and_init_evoswarm(self):
         self.assertEqual(wsp_main(["list-recipes"]), 0)
         self.assertEqual(
+            wsp_main(["validate-recipe", "r1-distill-qwen-1.5b/oe-tapered-safe-r16", "--require-scorecard-gates"]),
+            0,
+        )
+        self.assertEqual(
             wsp_main(["validate-recipe", "r1-distill-qwen-1.5b/oe-tapered-safe-r16", "--require-marketplace-gates"]),
             0,
         )
         self.assertEqual(
-            wsp_main(["validate-recipe", "r1-distill-qwen-1.5b/balanced-seed-r4", "--require-marketplace-gates"]),
+            wsp_main(["validate-recipe", "r1-distill-qwen-1.5b/balanced-seed-r4", "--require-scorecard-gates"]),
             1,
         )
         with tempfile.TemporaryDirectory() as tmp:

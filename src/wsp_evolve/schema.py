@@ -1,4 +1,4 @@
-"""Declarative Pydantic v2 schemas for WSP recipes and marketplace scorecards."""
+"""Declarative Pydantic v2 schemas for WSP recipes and catalog scorecards."""
 from __future__ import annotations
 
 import hashlib
@@ -215,8 +215,8 @@ class ScorecardSpec(BaseModel):
     guardrails_passed: bool
     notes: str = ""
 
-    def verify_marketplace_gates(self, recipe: RecipeSpec | None = None) -> list[str]:
-        """Return list of failed marketplace promotion gates (empty list = promoted)."""
+    def verify_scorecard_gates(self, recipe: RecipeSpec | None = None) -> list[str]:
+        """Return list of failed scorecard gates (empty list = PASS)."""
         failures: list[str] = []
         if self.n_errors != 0:
             failures.append(f"n_errors={self.n_errors} (must be 0)")
@@ -239,6 +239,9 @@ class ScorecardSpec(BaseModel):
                 f"recipe_sha256 mismatch: scorecard={self.recipe_sha256[:12]} vs recipe={recipe.canonical_sha256()[:12]}"
             )
         return failures
+
+    # Backward-compatible alias; prefer verify_scorecard_gates.
+    verify_marketplace_gates = verify_scorecard_gates
 
 
 def load_recipe(path: Path | str) -> RecipeSpec:

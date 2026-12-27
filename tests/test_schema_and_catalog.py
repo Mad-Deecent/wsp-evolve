@@ -65,23 +65,23 @@ class TestSchemaAndCatalog(unittest.TestCase):
         self.assertIn("r1-distill-qwen-1.5b/balanced-seed-r4", slugs)
         self.assertIn("qwen2.5-1.5b/simplerl-band0-4", slugs)
 
-        # Strict marketplace gates pass for the two guardrail-safe winners
+        # Strict catalog scorecard gates pass for the two guardrail-safe winners
         _, sc_oe, fails_oe = validate_recipe_bundle(
-            "r1-distill-qwen-1.5b/oe-tapered-safe-r16", require_marketplace_gates=True
+            "r1-distill-qwen-1.5b/oe-tapered-safe-r16", require_scorecard_gates=True
         )
         self.assertIsNotNone(sc_oe)
         self.assertEqual(fails_oe, [])
 
         _, sc_srl, fails_srl = validate_recipe_bundle(
-            "qwen2.5-1.5b/simplerl-band0-4", require_marketplace_gates=True
+            "qwen2.5-1.5b/simplerl-band0-4", require_scorecard_gates=True
         )
         self.assertIsNotNone(sc_srl)
         self.assertEqual(fails_srl, [])
 
-        # Compact seed honestly fails guardrails_passed=False under strict marketplace gates
+        # Compact seed honestly fails guardrails_passed=False under strict scorecard gates
         with self.assertRaises(ValueError):
             validate_recipe_bundle(
-                "r1-distill-qwen-1.5b/balanced-seed-r4", require_marketplace_gates=True
+                "r1-distill-qwen-1.5b/balanced-seed-r4", require_scorecard_gates=True
             )
 
     def test_scorecard_gate_checks(self):
@@ -95,8 +95,9 @@ class TestSchemaAndCatalog(unittest.TestCase):
             vs_spectrum_matched_randctrl=ContrastStats(delta=0.01, ci95=(-0.05, 0.08), perm_p=0.4),
             guardrails_passed=False,
         )
-        fails = sc.verify_marketplace_gates()
+        fails = sc.verify_scorecard_gates()
         self.assertEqual(len(fails), 3)
+        self.assertEqual(sc.verify_marketplace_gates(), fails)
 
 
 if __name__ == "__main__":

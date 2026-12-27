@@ -25,6 +25,6 @@ jobs:
       - name: Validate bundled recipe catalog
         run: |
           .venv/bin/wsp list-recipes
-          .venv/bin/wsp validate-recipe r1-distill-qwen-1.5b/oe-tapered-safe-r16 --require-marketplace-gates
-          .venv/bin/wsp validate-recipe qwen2.5-1.5b/simplerl-band0-4 --require-marketplace-gates
+          .venv/bin/wsp validate-recipe r1-distill-qwen-1.5b/oe-tapered-safe-r16 --require-scorecard-gates
+          .venv/bin/wsp validate-recipe qwen2.5-1.5b/simplerl-band0-4 --require-scorecard-gates
           .venv/bin/wsp validate-recipe r1-distill-qwen-1.5b/balanced-seed-r4

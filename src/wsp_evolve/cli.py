@@ -62,7 +62,7 @@ def _cmd_list_recipes(_: argparse.Namespace) -> int:
         if e.scorecard is None:
             gate = "unscored"
         else:
-            fails = e.scorecard.verify_marketplace_gates(e.recipe)
+            fails = e.scorecard.verify_scorecard_gates(e.recipe)
             gate = "PASS" if not fails else "PRESET"
         print(f"{e.slug:44s} {e.recipe.max_rank:4d} {len(e.recipe.donors):6d} {gate:>10s}")
     return 0
@@ -72,14 +72,14 @@ def _cmd_validate_recipe(args: argparse.Namespace) -> int:
     recipe, sc, failures = validate_recipe_bundle(
         args.recipe,
         scorecard_path=args.scorecard,
-        require_marketplace_gates=args.require_marketplace_gates,
+        require_scorecard_gates=args.require_scorecard_gates,
     )
     print(f"Schema OK: {recipe.slug} (sha256={recipe.canonical_sha256()[:12]}, donors={len(recipe.donors)}, max_rank={recipe.max_rank})")
     if sc is not None:
         if failures:
-            print(f"Marketplace gates: NOT MET ({'; '.join(failures)})")
+            print(f"Scorecard gates: NOT MET ({'; '.join(failures)})")
         else:
-            print("Marketplace gates: PASS")
+            print("Scorecard gates: PASS")
     return 0
 
 
@@ -173,7 +173,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_val = sub.add_parser("validate-recipe", help="Validate recipe YAML and optional scorecard JSON.")
     p_val.add_argument("recipe")
     p_val.add_argument("--scorecard", default=None)
-    p_val.add_argument("--require-marketplace-gates", action="store_true")
+    p_val.add_argument(
+        "--require-scorecard-gates",
+        action="store_true",
+        help="Fail unless scorecard.json passes all catalog scorecard gates.",
+    )
+    p_val.add_argument(
+        "--require-marketplace-gates",
+        action="store_true",
+        dest="require_scorecard_gates",
+        help=argparse.SUPPRESS,
+    )
     p_val.set_defaults(func=_cmd_validate_recipe)
 
     p_bld = sub.add_parser("build", help="Compile a recipe into a PEFT LoRA or merged checkpoint.")

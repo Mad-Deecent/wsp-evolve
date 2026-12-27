@@ -62,8 +62,8 @@ wsp check Qwen/Qwen2.5-1.5B hkust-nlp/Qwen-2.5-1.5B-SimpleRL-Zoo
 # 2. Browse curated recipes
 wsp list-recipes
 
-# 3. Validate a recipe & its marketplace scorecard gates
-wsp validate-recipe r1-distill-qwen-1.5b/oe-tapered-safe-r16 --require-marketplace-gates
+# 3. Validate a recipe & its catalog scorecard gates
+wsp validate-recipe r1-distill-qwen-1.5b/oe-tapered-safe-r16 --require-scorecard-gates
 
 # 4. Cache a donor's top-64 SVD basis (streaming) & compile a PEFT/vLLM cartridge
 wsp cache-basis --base Qwen/Qwen2.5-1.5B --donor hkust-nlp/Qwen-2.5-1.5B-SimpleRL-Zoo --out ./work/bases/simplerlzoo
@@ -97,7 +97,7 @@ Instead of redistributing derived weights, `recipes/` stores **declarative ~2 KB
 | `r1-distill-qwen-1.5b/balanced-seed-r4` | `R1-Distill-Qwen-1.5B` | `8.85 MB` (`r=4`) | Ultra-compact 2-donor STEM preset (`micro_stem` `40.75%`, tied with `oe-tapered-safe-r16`); `JSON-ToolCall` fell to `56.25%` vs base `66.67%` | Preset only |
 | `qwen2.5-1.5b/simplerl-band0-4` | `Qwen2.5-1.5B` | `r=4` (`0:4`) | Top 4 singular directions recover `84.1%` of `bf16` RL lift (`16.92%` vs `2.69%`, `p=5e-5`; `N=130`); note heavy termination/looping relief (`74.0% → 46.9%` max-token hits) | **PASS** |
 
-*Note on marketplace guardrails vs. Phase 9 research bar:* A **`PASS`** badge above means the recipe clears the **marketplace registry gates** in [`recipes/SCHEMA.md`](recipes/SCHEMA.md) (`0` errors, `p<0.05` vs base & spectrum-matched random control, `6/6` behavioral guardrails, matching recipe SHA). That is distinct from the original `wsp-quantum` **Phase 9 research bar**: on single-turn STEM, `oe-tapered-safe-r16` *tied* the compact `8.85 MB` `r=4` seed (`40.55%` vs `40.75%`, `p=1.0`), winning over the seed instead by rescuing `JSON-ToolCall` (`56.25% → 75.00%`) and cutting solved tokens (`-12.5%`).
+*Note on catalog scorecard gates vs. Phase 9 research bar:* `recipes/` is a **local, git-tracked catalog** in this repository today (any broader community marketplace is a future roadmap item). A **`PASS`** badge above means the recipe clears the **catalog scorecard gates** in [`recipes/SCHEMA.md`](recipes/SCHEMA.md) (`0` errors, `p<0.05` vs base & spectrum-matched random control, `6/6` behavioral guardrails, matching recipe SHA). That is distinct from the original `wsp-quantum` **Phase 9 research bar**: on single-turn STEM, `oe-tapered-safe-r16` *tied* the compact `8.85 MB` `r=4` seed (`40.55%` vs `40.75%`, `p=1.0`), winning over the seed instead by rescuing `JSON-ToolCall` (`56.25% → 75.00%`) and cutting solved tokens (`-12.5%`).
 
 *Terminology precision:* `mean_rel_fro` (`||ΔW||_F / ||W||_F`) measures **relative weight displacement** across the matrix (not parameter sparsity), and `mean_stable_rank` (`||ΔW||_F² / ||ΔW||_2²`) measures **spectral concentration / effective rank** (not a literal count of capabilities).
 

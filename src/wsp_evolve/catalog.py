@@ -76,15 +76,18 @@ def resolve_recipe_ref(slug_or_path: str | Path, recipes_root: Path | None = Non
 def validate_recipe_bundle(
     recipe_path: Path | str,
     scorecard_path: Path | str | None = None,
+    require_scorecard_gates: bool = False,
+    *,
     require_marketplace_gates: bool = False,
 ) -> tuple[RecipeSpec, ScorecardSpec | None, list[str]]:
+    strict = require_scorecard_gates or require_marketplace_gates
     entry = resolve_recipe_ref(recipe_path)
     sc = load_scorecard(scorecard_path) if scorecard_path else entry.scorecard
     gate_failures: list[str] = []
     if sc is not None:
-        gate_failures = sc.verify_marketplace_gates(entry.recipe)
-    elif require_marketplace_gates:
-        gate_failures = ["Missing scorecard.json (required for marketplace gates)."]
-    if require_marketplace_gates and gate_failures:
-        raise ValueError("Marketplace gate failures: " + "; ".join(gate_failures))
+        gate_failures = sc.verify_scorecard_gates(entry.recipe)
+    elif strict:
+        gate_failures = ["Missing scorecard.json (required for scorecard gates)."]
+    if strict and gate_failures:
+        raise ValueError("Scorecard gate failures: " + "; ".join(gate_failures))
     return entry.recipe, sc, gate_failures
