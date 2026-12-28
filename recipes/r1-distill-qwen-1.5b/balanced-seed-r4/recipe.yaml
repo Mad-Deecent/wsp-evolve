@@ -30,7 +30,7 @@ donors:
     mlp: 1.0
   overrides: {}
 - name: dler
-  model_id: nvidia/DLER-Qwen-1.5B
+  model_id: nvidia/DLER-R1-1.5B-Research
   weight: 1.0
   band_weights:
     0:2: 1.0

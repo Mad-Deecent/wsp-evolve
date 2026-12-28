@@ -1,7 +1,7 @@
 {
   "schema_version": "wsp-scorecard/v1",
   "recipe_slug": "r1-distill-qwen-1.5b/oe-tapered-safe-r16",
-  "recipe_sha256": "b76bb2f72665ab1a09e87d489bcac127c6eb1e27cef906ed3873dda6e27917c6",
+  "recipe_sha256": "49358e4dc99b537ee96eac9ddc7d4ca9efbeb7b415ad4c0735b0296316b6f59a",
   "dataset_name": "private_holdout.jsonl",
   "dataset_n": 179,
   "dataset_md5": "47f29820e58ecdf9f3661272e7780e96",
@@ -39,5 +39,5 @@
     "perm_p": 5e-05
   },
   "guardrails_passed": true,
-  "notes": "Passed all 6/6 guardrail checks (HumanEval, IFEval, JSON-ToolCall, macro-OOD, looping, truncation). Note: tied the compact 8.85 MB r=4 seed on micro-STEM (0.4055 vs 0.4075, p=1.0), while reducing solved-STEM median tokens -12.5% vs seed (-44.8% vs uniform Nemotron r=16) and preserving JSON-ToolCall (75.00% vs 56.25%)."
+  "notes": "Passed all 6/6 guardrail checks (HumanEval, IFEval, JSON-ToolCall, macro-OOD, looping, truncation). Note: tied the compact 8.85 MB r=4 seed on micro-STEM (0.4055 vs 0.4075, p=1.0), while reducing solved-STEM median tokens -12.5% vs seed (-44.8% vs uniform Nemotron r=16) and preserving JSON-ToolCall (75.00% vs 56.25%). Donor HF repo ID typo fixed (nvidia/DLER-Qwen-1.5B -> nvidia/DLER-R1-1.5B-Research); underlying weights and holdout metrics unchanged."
 }
