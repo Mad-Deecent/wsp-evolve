@@ -280,7 +280,7 @@ class GMMOutlierDetector:
         max_iter: int = 50,
         tol: float = 1e-4,
         var_floor: float = 1e-6,
-        z_threshold: float = 3.5,
+        z_threshold: float = 4.5,
         max_history: int = 1000,
     ) -> None:
         if not (1 <= n_components <= 3):
@@ -371,6 +371,10 @@ class GMMOutlierDetector:
         self._vars = variances
         self._weights = weights
 
+        # Regularize component variance in standardized space to prevent EM collapse
+        # on small N (e.g. N=50), while preserving sensitivity when a constant feature moves.
+        comp_var_floor = max(self.var_floor, 0.35)
+
         prev_ll = -math.inf
         for _ in range(self.max_iter):
             log_prob = self._log_component_probs(z)
@@ -384,7 +388,7 @@ class GMMOutlierDetector:
             self._means = (resp.T @ z) / nk[:, None]
             diff = z[:, None, :] - self._means[None, :, :]
             new_vars = np.sum(resp[:, :, None] * (diff * diff), axis=0) / nk[:, None]
-            self._vars = np.maximum(new_vars, self.var_floor)
+            self._vars = np.maximum(new_vars, comp_var_floor)
 
             if abs(total_ll - prev_ll) < self.tol:
                 break
@@ -393,9 +397,9 @@ class GMMOutlierDetector:
         train_ll = _logsumexp(self._log_component_probs(z), axis=1)
         mean_ll = float(np.mean(train_ll))
         std_ll = float(np.std(train_ll))
-        # Floor spread so near-constant healthy distributions don't turn tiny noise into outliers.
-        spread = max(std_ll, 0.5)
-        self._ll_threshold = mean_ll - self.z_threshold * spread
+        # Combine empirical spread with the Gaussian Mahalanobis drop at z_threshold.
+        margin = max(self.z_threshold * max(std_ll, 1.0), 0.5 * self.z_threshold * self.z_threshold)
+        self._ll_threshold = mean_ll - margin
         self._fitted = True
 
     def score(self, obs: TurnObservation | np.ndarray) -> GMMResult:
@@ -697,27 +701,36 @@ def _http_propose_recipe(
     return RecipeSpec.model_validate(parsed)
 
 
+def _is_finite_real(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
 @dataclass(frozen=True)
 class CanaryResult:
     """Outcome of a mandatory isolated canary comparison (`v2` vs `v1`)."""
 
     baseline_score: float
     candidate_score: float
-    guardrails_passed: bool = True
+    guardrails_passed: bool = False
     passed: bool | None = None
     details: dict[str, Any] = field(default_factory=dict)
 
     @property
     def accepted(self) -> bool:
-        explicit_ok = True if self.passed is None else bool(self.passed)
-        return explicit_ok and bool(self.guardrails_passed) and (self.candidate_score > self.baseline_score)
+        if not isinstance(self.guardrails_passed, bool) or self.guardrails_passed is not True:
+            return False
+        if self.passed is not None and (not isinstance(self.passed, bool) or self.passed is not True):
+            return False
+        if not (_is_finite_real(self.baseline_score) and _is_finite_real(self.candidate_score)):
+            return False
+        return float(self.candidate_score) > float(self.baseline_score)
 
 
 @dataclass(frozen=True)
 class StewardDecision:
     """Result returned and atomically persisted by `LiveRecipeSteward.step()`."""
 
-    decision: str  # "accepted" | "rejected" | "rolled_back"
+    decision: str  # "accepted" | "rejected" | "rolled_back" | "rollback_failed" | "suspended"
     reason: str
     version: int
     route_name: str
@@ -776,8 +789,27 @@ class LiveRecipeSteward:
         self.board_client = board_client
         self.bounds = mutation_bounds or MutationBounds()
         self.version = 1
+        self.suspended = False
+        self.suspension_reason = ""
         self._step_seq = 0
         self._lock = threading.Lock()
+
+    def reconcile(
+        self,
+        *,
+        cartridge_path: Path | str,
+        recipe: RecipeSpec | None = None,
+    ) -> None:
+        """Clear promotion suspension after operator verifies the live cartridge state."""
+        verified = Path(cartridge_path)
+        if not verified.is_dir():
+            raise ValueError(f"Verified baseline cartridge path does not exist: {verified}")
+        with self._lock:
+            self.current_cartridge_path = verified
+            if recipe is not None:
+                self.current_recipe = recipe
+            self.suspended = False
+            self.suspension_reason = ""
 
     def _propose(self, trigger: dict[str, Any]) -> RecipeSpec:
         if self.propose_fn is not None:
@@ -845,16 +877,58 @@ class LiveRecipeSteward:
             return json.loads(raw)
 
     @staticmethod
+    def _validate_swap_response(res: Any) -> dict[str, Any]:
+        if not isinstance(res, dict):
+            raise RuntimeError(f"Swap returned non-object response: {type(res).__name__}")
+        if res.get("error"):
+            raise RuntimeError(f"Swap returned error: {res.get('error')}")
+        if res.get("ok") is False:
+            raise RuntimeError("Swap returned ok=False")
+        if res.get("swapped") is False:
+            raise RuntimeError(f"Swap did not apply (reason={res.get('reason')!r})")
+        return res
+
+    @staticmethod
     def _normalize_canary(raw: CanaryResult | dict[str, Any]) -> CanaryResult:
         if isinstance(raw, CanaryResult):
+            if not _is_finite_real(raw.baseline_score) or not _is_finite_real(raw.candidate_score):
+                raise ValueError("Canary scores must be finite real numbers.")
+            if not isinstance(raw.guardrails_passed, bool):
+                raise ValueError("Canary guardrails_passed must be a boolean.")
+            if raw.passed is not None and not isinstance(raw.passed, bool):
+                raise ValueError("Canary passed must be a boolean or None.")
             return raw
+        if not isinstance(raw, dict):
+            raise TypeError(f"Canary result must be CanaryResult or dict, got {type(raw).__name__}.")
+        for req_key in ("baseline_score", "candidate_score", "guardrails_passed"):
+            if req_key not in raw:
+                raise ValueError(f"Canary result missing required field {req_key!r}.")
+        base_s = raw["baseline_score"]
+        cand_s = raw["candidate_score"]
+        gp = raw["guardrails_passed"]
+        passed = raw.get("passed")
+        if not _is_finite_real(base_s) or not _is_finite_real(cand_s):
+            raise ValueError("Canary scores must be finite real numbers.")
+        if not isinstance(gp, bool):
+            raise ValueError(f"Canary guardrails_passed must be bool, got {type(gp).__name__}.")
+        if passed is not None and not isinstance(passed, bool):
+            raise ValueError(f"Canary passed must be bool or None, got {type(passed).__name__}.")
         return CanaryResult(
-            baseline_score=float(raw["baseline_score"]),
-            candidate_score=float(raw["candidate_score"]),
-            guardrails_passed=bool(raw.get("guardrails_passed", True)),
-            passed=raw.get("passed"),
+            baseline_score=float(base_s),
+            candidate_score=float(cand_s),
+            guardrails_passed=gp,
+            passed=passed,
             details=dict(raw.get("details") or {}),
         )
+
+    def _attempt_rollback(self, prev_path: Path) -> bool:
+        try:
+            rb_res = self._do_swap(self.route_name, prev_path)
+            self._validate_swap_response(rb_res)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Rollback to %s failed for route %r: %s", prev_path, self.route_name, exc)
+            return False
 
     def _persist_report(self, decision: str, seq: int, payload: dict[str, Any]) -> Path:
         report_path = self.report_dir / f"canary-{seq:04d}-{decision}.json"
@@ -869,6 +943,35 @@ class LiveRecipeSteward:
             baseline_sha = baseline_recipe.canonical_sha256()
             prev_path = self.current_cartridge_path
 
+            if self.suspended:
+                reason = self.suspension_reason or "steward_suspended"
+                report_path = self._persist_report(
+                    "suspended",
+                    seq,
+                    {
+                        "decision": "suspended",
+                        "reason": reason,
+                        "version": self.version,
+                        "route": self.route_name,
+                        "baseline_sha256": baseline_sha,
+                        "candidate_sha256": "",
+                        "canary": {},
+                        "trigger": trigger,
+                        "timestamp": time.time(),
+                    },
+                )
+                return StewardDecision(
+                    decision="suspended",
+                    reason=reason,
+                    version=self.version,
+                    route_name=self.route_name,
+                    report_path=report_path,
+                    candidate_sha256="",
+                    baseline_sha256=baseline_sha,
+                    canary={},
+                    trigger=trigger,
+                )
+
             if self.board_client is not None:
                 self.board_client.maybe_alert(
                     triggered=True,
@@ -876,6 +979,34 @@ class LiveRecipeSteward:
                     trace_ids=list(trigger.get("trace_ids") or []),
                     metrics=trigger.get("details") if isinstance(trigger.get("details"), dict) else None,
                     tags=["telemetry-alert"],
+                )
+
+            if prev_path is None or not prev_path.is_dir():
+                report_path = self._persist_report(
+                    "rejected",
+                    seq,
+                    {
+                        "decision": "rejected",
+                        "reason": "missing_baseline_cartridge",
+                        "version": self.version,
+                        "route": self.route_name,
+                        "baseline_sha256": baseline_sha,
+                        "candidate_sha256": "",
+                        "canary": {"accepted": False, "error": "missing_baseline_cartridge"},
+                        "trigger": trigger,
+                        "timestamp": time.time(),
+                    },
+                )
+                return StewardDecision(
+                    decision="rejected",
+                    reason="missing_baseline_cartridge",
+                    version=self.version,
+                    route_name=self.route_name,
+                    report_path=report_path,
+                    candidate_sha256="",
+                    baseline_sha256=baseline_sha,
+                    canary={"accepted": False, "error": "missing_baseline_cartridge"},
+                    trigger=trigger,
                 )
 
             candidate_recipe = self._propose(trigger)
@@ -955,23 +1086,23 @@ class LiveRecipeSteward:
 
             swap_res: dict[str, Any] | None = None
             try:
-                swap_res = self._do_swap(self.route_name, compiled_dir)
+                raw_swap_res = self._do_swap(self.route_name, compiled_dir)
+                swap_res = self._validate_swap_response(raw_swap_res)
             except Exception as exc:  # noqa: BLE001
-                rollback_ok: bool | None = None
-                if prev_path is not None:
-                    try:
-                        self._do_swap(self.route_name, prev_path)
-                        rollback_ok = True
-                    except Exception:  # noqa: BLE001
-                        rollback_ok = False
+                rollback_ok = self._attempt_rollback(prev_path)
+                decision = "rolled_back" if rollback_ok else "rollback_failed"
+                if not rollback_ok:
+                    self.suspended = True
+                    self.suspension_reason = "swap_and_rollback_failed"
                 report_path = self._persist_report(
-                    "rolled_back",
+                    decision,
                     seq,
                     {
-                        "decision": "rolled_back",
+                        "decision": decision,
                         "reason": "swap_failed",
                         "error": f"{type(exc).__name__}: {exc}",
                         "rollback_ok": rollback_ok,
+                        "suspended": self.suspended,
                         "version": self.version,
                         "route": self.route_name,
                         "baseline_sha256": baseline_sha,
@@ -983,7 +1114,7 @@ class LiveRecipeSteward:
                     },
                 )
                 return StewardDecision(
-                    decision="rolled_back",
+                    decision=decision,
                     reason="swap_failed",
                     version=self.version,
                     route_name=self.route_name,
@@ -1000,21 +1131,20 @@ class LiveRecipeSteward:
                 smoke_ok = False
                 smoke_err = ""
                 try:
-                    smoke_ok = bool(self.smoke_fn(self.route_name))
+                    smoke_ok = self.smoke_fn(self.route_name) is True
                 except Exception as exc:  # noqa: BLE001
                     smoke_err = f"{type(exc).__name__}: {exc}"
                 if not smoke_ok:
-                    rollback_ok = None
-                    if prev_path is not None:
-                        try:
-                            self._do_swap(self.route_name, prev_path)
-                            rollback_ok = True
-                        except Exception:  # noqa: BLE001
-                            rollback_ok = False
+                    rollback_ok = self._attempt_rollback(prev_path)
+                    decision = "rolled_back" if rollback_ok else "rollback_failed"
+                    if not rollback_ok:
+                        self.suspended = True
+                        self.suspension_reason = "smoke_and_rollback_failed"
                     payload: dict[str, Any] = {
-                        "decision": "rolled_back",
+                        "decision": decision,
                         "reason": "post_swap_smoke_failed",
                         "rollback_ok": rollback_ok,
+                        "suspended": self.suspended,
                         "version": self.version,
                         "route": self.route_name,
                         "baseline_sha256": baseline_sha,
@@ -1027,9 +1157,9 @@ class LiveRecipeSteward:
                     }
                     if smoke_err:
                         payload["smoke_error"] = smoke_err
-                    report_path = self._persist_report("rolled_back", seq, payload)
+                    report_path = self._persist_report(decision, seq, payload)
                     return StewardDecision(
-                        decision="rolled_back",
+                        decision=decision,
                         reason="post_swap_smoke_failed",
                         version=self.version,
                         route_name=self.route_name,
@@ -1082,6 +1212,7 @@ class TelemetryWatcher:
     def __init__(
         self,
         *,
+        route_name: str | None = None,
         drift_detector: DriftDetector | None = None,
         gmm_detector: GMMOutlierDetector | None = None,
         board_client: BoardAlertClient | None = None,
@@ -1091,10 +1222,21 @@ class TelemetryWatcher:
         self.gmm = gmm_detector or GMMOutlierDetector()
         self.board_client = board_client
         self.steward = steward
+        self.route_name = (
+            route_name.strip()
+            if route_name is not None and route_name.strip()
+            else (steward.route_name if steward is not None else None)
+        )
         self._offset = 0
 
-    def ingest_event(self, event: dict[str, Any]) -> tuple[DriftEvent, GMMResult, StewardDecision | None]:
-        """Process one JSON event dict and invoke alert/steward only when detectors trip."""
+    def ingest_event(self, event: dict[str, Any]) -> tuple[DriftEvent, GMMResult, StewardDecision | None] | None:
+        """Process one JSON event dict matching `route_name` (ignoring admin swaps/other routes)."""
+        if event.get("name") == "wsp.admin.swap":
+            return None
+        if self.route_name is not None:
+            ev_route = str(event.get("gen_ai.request.model") or event.get("wsp.route") or "")
+            if ev_route != self.route_name:
+                return None
         obs = TurnObservation.from_event(event)
         drift_ev = self.drift.update(obs)
         gmm_res = self.gmm.observe(obs)
@@ -1126,7 +1268,7 @@ class TelemetryWatcher:
         return drift_ev, gmm_res, decision
 
     def poll_jsonl(self, path: Path | str) -> list[tuple[DriftEvent, GMMResult, StewardDecision | None]]:
-        """Read any newly appended JSONL lines from `path` and ingest them."""
+        """Read any newly appended JSONL lines from `path` and ingest matching route events."""
         p = Path(path)
         if not p.is_file():
             return []
@@ -1148,7 +1290,9 @@ class TelemetryWatcher:
                     event = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(event, dict) and event.get("name") != "wsp.admin.swap":
-                    results.append(self.ingest_event(event))
+                if isinstance(event, dict):
+                    res = self.ingest_event(event)
+                    if res is not None:
+                        results.append(res)
             self._offset = fh.tell()
         return results

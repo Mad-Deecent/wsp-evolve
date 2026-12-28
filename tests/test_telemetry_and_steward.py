@@ -775,7 +775,7 @@ def test_live_steward_accept_reject_and_rollback(tmp_path: Path) -> None:
         current_cartridge_path=v1_dir,
         compile_fn=_compile_stub,
         swap_fn=_swap_stub,
-        canary_fn=lambda _b, _c, _p: CanaryResult(baseline_score=0.70, candidate_score=0.68),
+        canary_fn=lambda _b, _c, _p: CanaryResult(baseline_score=0.70, candidate_score=0.68, guardrails_passed=True),
     )
     d_rej = steward.step({"metrics": ["score_delta"], "trace_ids": ["t-rej"]})
     assert d_rej.decision == "rejected"
@@ -783,8 +783,8 @@ def test_live_steward_accept_reject_and_rollback(tmp_path: Path) -> None:
     assert json.loads(d_rej.report_path.read_text(encoding="utf-8"))["decision"] == "rejected"
     assert steward.version == 1
 
-    # 2) Accept: canary beats baseline -> swaps to v2, updates version, persists report.
-    steward.canary_fn = lambda _b, _c, _p: CanaryResult(baseline_score=0.70, candidate_score=0.78)
+    # 2) Accept: canary beats baseline with explicit guardrails_passed=True -> swaps to v2.
+    steward.canary_fn = lambda _b, _c, _p: CanaryResult(baseline_score=0.70, candidate_score=0.78, guardrails_passed=True)
     d_acc = steward.step({"metrics": ["score_delta"], "trace_ids": ["t-acc"]})
     assert d_acc.decision == "accepted"
     assert len(swaps) == 1
@@ -821,8 +821,129 @@ def test_live_steward_accept_reject_and_rollback(tmp_path: Path) -> None:
     assert swaps[-1][1] == v2_path
 
 
+def test_canary_fail_closed_and_missing_baseline(tmp_path: Path) -> None:
+    base = _make_sample_recipe()
+    v1_dir = _make_dummy_cartridge(tmp_path / "v1", marker="v1")
+    swaps: list[tuple[str, Path]] = []
+
+    def _compile_stub(recipe: RecipeSpec, out_dir: Path) -> Path:
+        return _make_dummy_cartridge(out_dir, marker=f"w={recipe.donors[0].weight}")
+
+    def _swap_stub(route: str, path: Path) -> dict[str, Any]:
+        swaps.append((route, path))
+        return {"swapped": True}
+
+    # Absent baseline blocks promotion without calling swap.
+    no_base = LiveRecipeSteward(
+        base_recipe=base,
+        proxy_admin_url="http://127.0.0.1:8082",
+        route_name="coder",
+        report_dir=tmp_path / "reports_nb",
+        current_cartridge_path=None,
+        compile_fn=_compile_stub,
+        swap_fn=_swap_stub,
+        canary_fn=lambda _b, _c, _p: CanaryResult(baseline_score=0.5, candidate_score=0.9, guardrails_passed=True),
+    )
+    d_nb = no_base.step({"metrics": ["score_delta"]})
+    assert d_nb.decision == "rejected"
+    assert d_nb.reason == "missing_baseline_cartridge"
+    assert swaps == []
+
+    # CanaryResult defaults guardrails_passed to False (fail-closed).
+    assert CanaryResult(baseline_score=0.5, candidate_score=0.9).accepted is False
+    assert CanaryResult(baseline_score=0.5, candidate_score=float("nan"), guardrails_passed=True).accepted is False
+    assert CanaryResult(baseline_score=float("inf"), candidate_score=0.9, guardrails_passed=True).accepted is False
+
+    # Malformed dict canary results all fail closed with zero swap.
+    bad_payloads: list[Any] = [
+        {"baseline_score": 0.5, "candidate_score": 0.9},  # missing guardrails_passed
+        {"baseline_score": 0.5, "candidate_score": 0.9, "guardrails_passed": "false"},
+        {"baseline_score": 0.5, "candidate_score": 0.9, "guardrails_passed": True, "passed": "true"},
+        {"baseline_score": 0.5, "candidate_score": float("nan"), "guardrails_passed": True},
+        {"baseline_score": False, "candidate_score": 0.9, "guardrails_passed": True},
+        "not-a-dict",
+    ]
+    steward = LiveRecipeSteward(
+        base_recipe=base,
+        proxy_admin_url="http://127.0.0.1:8082",
+        route_name="coder",
+        report_dir=tmp_path / "reports_bad",
+        current_cartridge_path=v1_dir,
+        compile_fn=_compile_stub,
+        swap_fn=_swap_stub,
+        canary_fn=lambda _b, _c, _p: bad_payloads[0],
+    )
+    for bad in bad_payloads:
+        steward.canary_fn = lambda _b, _c, _p, _v=bad: _v
+        dec = steward.step({"metrics": ["score_delta"]})
+        assert dec.decision == "rejected"
+        assert dec.reason == "canary_exception"
+    assert swaps == []
+
+
+def test_rollback_failure_suspends_and_negative_swap_ack(tmp_path: Path) -> None:
+    base = _make_sample_recipe()
+    v1_dir = _make_dummy_cartridge(tmp_path / "v1", marker="v1")
+    swaps: list[Path] = []
+
+    def _compile_stub(recipe: RecipeSpec, out_dir: Path) -> Path:
+        return _make_dummy_cartridge(out_dir, marker=f"w={recipe.donors[0].weight}")
+
+    # Negative swap acknowledgment triggers rollback path.
+    neg_calls = {"n": 0}
+
+    def _neg_swap(_route: str, path: Path) -> dict[str, Any]:
+        neg_calls["n"] += 1
+        swaps.append(path)
+        if neg_calls["n"] == 1:
+            return {"swapped": False, "error": "backend rejected"}
+        return {"swapped": True}
+
+    steward = LiveRecipeSteward(
+        base_recipe=base,
+        proxy_admin_url="http://127.0.0.1:8082",
+        route_name="coder",
+        report_dir=tmp_path / "reports_neg",
+        current_cartridge_path=v1_dir,
+        compile_fn=_compile_stub,
+        swap_fn=_neg_swap,
+        canary_fn=lambda _b, _c, _p: CanaryResult(baseline_score=0.5, candidate_score=0.8, guardrails_passed=True),
+    )
+    d_neg = steward.step({"metrics": ["score_delta"]})
+    assert d_neg.decision == "rolled_back"
+    assert d_neg.reason == "swap_failed"
+    assert d_neg.rollback_ok is True
+    assert swaps[-1] == v1_dir
+
+    # Failed smoke + failed rollback -> rollback_failed, suspends further promotions until reconcile().
+    def _smoke_then_fail_rb(_route: str, path: Path) -> dict[str, Any]:
+        if path == v1_dir:
+            raise RuntimeError("rollback unreachable")
+        return {"swapped": True}
+
+    steward.swap_fn = _smoke_then_fail_rb
+    steward.smoke_fn = lambda _rt: False
+    d_rf = steward.step({"metrics": ["truncation_rate"]})
+    assert d_rf.decision == "rollback_failed"
+    assert d_rf.rollback_ok is False
+    assert steward.suspended is True
+
+    # Subsequent step refuses to promote while suspended.
+    d_susp = steward.step({"metrics": ["score_delta"]})
+    assert d_susp.decision == "suspended"
+
+    # Reconcile clears suspension and allows promotion again.
+    steward.reconcile(cartridge_path=v1_dir)
+    assert steward.suspended is False
+    steward.swap_fn = lambda _rt, _p: {"swapped": True}
+    steward.smoke_fn = lambda _rt: True
+    d_ok = steward.step({"metrics": ["score_delta"]})
+    assert d_ok.decision == "accepted"
+
+
 def test_live_steward_http_proposer_and_watcher_tail(tmp_path: Path) -> None:
     base = _make_sample_recipe()
+    v1_dir = _make_dummy_cartridge(tmp_path / "v1", marker="v1")
     proposed_yaml = (
         "schema_version: wsp-recipe/v1\n"
         "slug: test/demo-r4\n"
@@ -844,6 +965,7 @@ def test_live_steward_http_proposer_and_watcher_tail(tmp_path: Path) -> None:
             proxy_admin_url="http://127.0.0.1:8082",
             route_name="coder",
             report_dir=tmp_path / "reports",
+            current_cartridge_path=v1_dir,
             proposer_url=f"{llm.base_url}/v1",
             proposer_model="local-proposer",
             compile_fn=lambda r, d: _make_dummy_cartridge(d, marker=str(r.donors[0].weight)),
@@ -851,6 +973,7 @@ def test_live_steward_http_proposer_and_watcher_tail(tmp_path: Path) -> None:
             canary_fn=lambda _b, cand, _p: CanaryResult(
                 baseline_score=0.5,
                 candidate_score=0.6,
+                guardrails_passed=True,
                 details={"proposed_weight": cand.donors[0].weight},
             ),
         )
@@ -860,9 +983,27 @@ def test_live_steward_http_proposer_and_watcher_tail(tmp_path: Path) -> None:
         )
         lines = []
         for i in range(4):
-            lines.append(json.dumps({"name": "wsp.chat.completions", "trace_id": f"ok-{i}", "gen_ai.response.finish_reasons": ["stop"]}))
+            lines.append(
+                json.dumps(
+                    {
+                        "name": "wsp.chat.completions",
+                        "gen_ai.request.model": "coder",
+                        "trace_id": f"ok-{i}",
+                        "gen_ai.response.finish_reasons": ["stop"],
+                    }
+                )
+            )
         for i in range(6):
-            lines.append(json.dumps({"name": "wsp.chat.completions", "trace_id": f"tr-{i}", "gen_ai.response.finish_reasons": ["length"]}))
+            lines.append(
+                json.dumps(
+                    {
+                        "name": "wsp.chat.completions",
+                        "gen_ai.request.model": "coder",
+                        "trace_id": f"tr-{i}",
+                        "gen_ai.response.finish_reasons": ["length"],
+                    }
+                )
+            )
         lines.append(json.dumps({"name": "wsp.admin.swap", "trace_id": "sw-1"}))
         jsonl_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -875,3 +1016,60 @@ def test_live_steward_http_proposer_and_watcher_tail(tmp_path: Path) -> None:
         assert decisions[0].canary["details"]["proposed_weight"] == pytest.approx(1.05)
         assert len(swaps) >= 1
         assert len(llm.requests) >= 1
+
+
+def test_watcher_route_isolation_and_stationary_false_positives(tmp_path: Path) -> None:
+    base = _make_sample_recipe()
+    v1_dir = _make_dummy_cartridge(tmp_path / "v1", marker="v1")
+    swaps_b: list[Path] = []
+    steward_b = LiveRecipeSteward(
+        base_recipe=base,
+        proxy_admin_url="http://127.0.0.1:8082",
+        route_name="route-b",
+        report_dir=tmp_path / "reports_b",
+        current_cartridge_path=v1_dir,
+        compile_fn=lambda r, d: _make_dummy_cartridge(d, marker=str(r.donors[0].weight)),
+        swap_fn=lambda _rt, p: (swaps_b.append(p), {"swapped": True})[1],
+        canary_fn=lambda _b, _c, _p: CanaryResult(baseline_score=0.5, candidate_score=0.8, guardrails_passed=True),
+    )
+    watcher_b = TelemetryWatcher(
+        drift_detector=DriftDetector(warmup=5, truncation_threshold=1.0, error_conc_threshold=1.0),
+        steward=steward_b,
+    )
+
+    rng = np.random.default_rng(123)
+    jsonl_path = tmp_path / "interleaved.jsonl"
+    lines: list[str] = []
+    # Interleave failing route-a turns with healthy stationary route-b turns.
+    for i in range(60):
+        lines.append(
+            json.dumps(
+                {
+                    "name": "wsp.chat.completions",
+                    "gen_ai.request.model": "route-a",
+                    "trace_id": f"a-{i}",
+                    "gen_ai.response.finish_reasons": ["length"],
+                    "wsp.error_class": "upstream_http_500",
+                    "gen_ai.usage.output_tokens": 2000,
+                }
+            )
+        )
+        lines.append(
+            json.dumps(
+                {
+                    "name": "wsp.chat.completions",
+                    "gen_ai.request.model": "route-b",
+                    "trace_id": f"b-{i}",
+                    "gen_ai.response.finish_reasons": ["stop"],
+                    "gen_ai.usage.output_tokens": int(150 + rng.normal(0.0, 10.0)),
+                    "wsp.latency_s": float(max(0.1, 0.4 + rng.normal(0.0, 0.03))),
+                }
+            )
+        )
+    jsonl_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    results = watcher_b.poll_jsonl(jsonl_path)
+    assert len(results) == 60  # only route-b events processed
+    assert all(dec is None for _, _, dec in results)
+    assert all(not d.triggered for d, _, _ in results)
+    assert swaps_b == []
