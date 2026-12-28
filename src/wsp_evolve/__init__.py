@@ -26,6 +26,18 @@ from wsp_evolve.exporters import (
     get_exporter,
     read_gguf_metadata,
 )
+from wsp_evolve.publishers import (
+    CartridgePublisher,
+    GitHubReleasePublisher,
+    HuggingFacePublisher,
+    PublishResult,
+    S3Publisher,
+    get_publisher,
+    parse_publish_target,
+    publish_cartridge,
+    register_publisher,
+    render_model_card,
+)
 from wsp_evolve.schema import (
     BaseModelSpec,
     ContrastStats,
@@ -76,4 +88,14 @@ __all__ = [
     "PeftLoRAExporter",
     "get_exporter",
     "read_gguf_metadata",
+    "CartridgePublisher",
+    "GitHubReleasePublisher",
+    "HuggingFacePublisher",
+    "PublishResult",
+    "S3Publisher",
+    "get_publisher",
+    "parse_publish_target",
+    "publish_cartridge",
+    "register_publisher",
+    "render_model_card",
 ]

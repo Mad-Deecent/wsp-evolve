@@ -87,6 +87,11 @@ wsp build qwen2.5-1.5b/simplerl-band0-4 --donor-basis simplerlzoo=./work/bases/s
 
 # 7. Scaffold a 1:1 EvoSwarm + Hugging Face Legion multi-cartridge workspace
 wsp init-evoswarm ./my_swarm_ws --recipe r1-distill-qwen-1.5b/oe-tapered-safe-r16
+
+# 8. Publish a compiled cartridge (auto-generates model card README.md)
+wsp push ./work/cartridges/b0_4 hf://your-user/qwen2.5-1.5b-wsp-b0-4 --private --dry-run
+wsp push ./work/cartridges/b0_4.gguf github://your-user/my-cartridges@v0.1.0 --dry-run
+wsp push ./work/cartridges/b0_4 s3://my-bucket/cartridges/b0_4 --endpoint-url http://minio:9000 --dry-run
 ```
 
 ---
@@ -117,6 +122,7 @@ Instead of redistributing derived weights, `recipes/` stores **declarative ~2 KB
   - `gguf` (`GGUFLoRAExporter`): pure-Python zero-dependency GGUF v3 LoRA adapter writer (`--format gguf`) for `llama.cpp`, Ollama, and LM Studio, supporting `fp32`/`fp16`/`bf16`, exact GGML dimensions (`ne[0]`, `ne[1]`), `adapter.lora.alpha` scaling, and `llama`-family RoPE row permutation on `q_proj`/`k_proj`.
   - `merged` (`MergedCheckpointExporter`): streaming full-checkpoint merge with **`base_config_sha256` verification** and a **`bf16` ULP-snapping safety block** when relative weight displacement `< 0.2%`.
 - **`src/wsp_evolve/backends.py` (`EvalBackend`):** `VLLMHotSwapBackend` (`/v1/load_lora_adapter`) and in-process `PeftTransformersBackend` (Colab T4 friendly).
+- **`src/wsp_evolve/publishers.py` (`CartridgePublisher`):** Pluggable `wsp push` adapters for Hugging Face (`hf://`, `.[hub]`), GitHub Releases (`github://`, pure stdlib), and S3 / S3-compatible stores (`s3://`, `.[s3]`), with staged `README.md` model cards, optional `scorecard.json` provenance, and `--dry-run`.
 - **`src/wsp_evolve/evoswarm_bridge.py` (`EvoSwarm` + `Legion`):** Generates 1:1 `initial_program.py` + `evaluator.py` + `config.yaml` (plus Stage-2 `T=0.6, k=4` mirage filter) and a **multi-cartridge Legion `spec.yaml`** routing `planner`, `solver`, and `verifier` roles to distinct LoRA cartridges on one shared `vLLM --enable-lora` base model.
 
 ---

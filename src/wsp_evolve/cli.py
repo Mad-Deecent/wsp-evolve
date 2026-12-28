@@ -17,6 +17,8 @@ from wsp_evolve.core import (
 )
 from wsp_evolve.evoswarm_bridge import scaffold_evoswarm_project
 from wsp_evolve.exporters import get_exporter
+from wsp_evolve.publishers import publish_cartridge
+from wsp_evolve.schema import load_scorecard
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
@@ -153,6 +155,43 @@ def _cmd_init_evoswarm(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_push(args: argparse.Namespace) -> int:
+    recipe = None
+    scorecard = None
+    if args.recipe:
+        entry = resolve_recipe_ref(args.recipe, catalog=_resolve_catalog(args))
+        recipe = entry.recipe
+        scorecard = entry.scorecard
+    if args.scorecard:
+        scorecard = load_scorecard(args.scorecard)
+
+    res = publish_cartridge(
+        args.cartridge,
+        args.target,
+        provider=args.to,
+        tag=args.tag,
+        private=args.private,
+        token=args.token,
+        revision=args.revision,
+        commit_message=args.commit_message,
+        endpoint_url=args.endpoint_url,
+        region=args.region,
+        scorecard=scorecard,
+        recipe=recipe,
+        generate_card=not args.no_card,
+        dry_run=args.dry_run,
+    )
+    if args.json:
+        print(json.dumps(res.to_dict(), indent=2))
+    else:
+        prefix = "[dry-run] " if res.dry_run else ""
+        print(
+            f"{prefix}Published via {res.provider} -> {res.url} "
+            f"({len(res.files)} files)"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="wsp", description="Zero-training Weight-Space Programming CLI.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -223,6 +262,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_evo.add_argument("--catalog", default="", help=_catalog_help)
     p_evo.add_argument("--vllm-url", default="http://localhost:8000/v1")
     p_evo.set_defaults(func=_cmd_init_evoswarm)
+
+    p_push = sub.add_parser(
+        "push",
+        help="Publish a compiled cartridge to Hugging Face, GitHub Releases, or S3.",
+    )
+    p_push.add_argument("cartridge", help="Path to a cartridge directory or single .gguf file.")
+    p_push.add_argument(
+        "target",
+        help="Destination URI (hf://owner/repo, github://owner/repo[@tag], s3://bucket/prefix) or bare path with --to.",
+    )
+    p_push.add_argument("--to", choices=("", "hf", "github", "s3"), default="")
+    p_push.add_argument("--tag", default="", help="Release tag override for GitHub Releases.")
+    p_push.add_argument("--private", action="store_true", help="Create private repo (HF) or draft release (GitHub).")
+    p_push.add_argument("--endpoint-url", default="", help="Custom S3 endpoint URL (MinIO, R2, Garage, Ceph).")
+    p_push.add_argument("--region", default="", help="AWS/S3 region override.")
+    p_push.add_argument("--revision", default="", help="Target branch/revision for Hugging Face uploads.")
+    p_push.add_argument("--commit-message", default="", help="Commit message for Hugging Face uploads.")
+    p_push.add_argument("--scorecard", default="", help="Optional scorecard.json path to include & render in model card.")
+    p_push.add_argument("--recipe", default="", help="Optional recipe slug/path for model card provenance.")
+    p_push.add_argument("--catalog", default="", help=_catalog_help)
+    p_push.add_argument("--no-card", action="store_true", help="Skip auto-generating README.md model card.")
+    p_push.add_argument("--token", default="", help="Explicit auth token (defaults to HF_TOKEN / GITHUB_TOKEN / GH_TOKEN).")
+    p_push.add_argument("--dry-run", action="store_true", help="Validate and list files without uploading.")
+    p_push.add_argument("--json", action="store_true", help="Emit JSON result.")
+    p_push.set_defaults(func=_cmd_push)
     return ap
 
 
