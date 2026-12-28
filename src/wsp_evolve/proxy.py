@@ -32,6 +32,16 @@ from wsp_evolve.backends import VLLMHotSwapBackend
 from wsp_evolve.catalog import resolve_recipe_ref
 from wsp_evolve.core import compile_delta
 from wsp_evolve.exporters import get_exporter
+from wsp_evolve.telemetry import (
+    OTLP_STATUS_ERROR,
+    OTLP_STATUS_OK,
+    SPAN_KIND_SERVER,
+    TelemetryExporter,
+    format_traceparent,
+    new_span_id,
+    new_trace_id,
+    parse_traceparent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +175,69 @@ def _format_host_for_url(host: str) -> str:
     if ":" in clean:
         return f"[{clean}]"
     return clean
+
+
+class _ResponseUsageTracker:
+    """Best-effort usage and finish_reason extractor that never alters response bytes."""
+
+    def __init__(self) -> None:
+        self.input_tokens: int | None = None
+        self.output_tokens: int | None = None
+        self.finish_reasons: list[str] = []
+
+    def _record_payload(self, obj: Any) -> None:
+        if not isinstance(obj, dict):
+            return
+        usage = obj.get("usage")
+        if isinstance(usage, dict):
+            inp = usage.get("prompt_tokens", usage.get("input_tokens"))
+            out = usage.get("completion_tokens", usage.get("output_tokens"))
+            if isinstance(inp, (int, float)) and not isinstance(inp, bool):
+                self.input_tokens = int(inp)
+            if isinstance(out, (int, float)) and not isinstance(out, bool):
+                self.output_tokens = int(out)
+        choices = obj.get("choices")
+        if isinstance(choices, list):
+            for ch in choices:
+                if not isinstance(ch, dict):
+                    continue
+                fr = ch.get("finish_reason")
+                if fr is not None and str(fr):
+                    fr_s = str(fr)
+                    if fr_s not in self.finish_reasons:
+                        self.finish_reasons.append(fr_s)
+
+    def ingest_json(self, raw: bytes) -> None:
+        if not raw:
+            return
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return
+        self._record_payload(obj)
+
+    def ingest_sse_line(self, raw_line: bytes) -> None:
+        line = raw_line.strip()
+        if not line or not line.startswith(b"data:"):
+            return
+        data = line[5:].strip()
+        if not data or data == b"[DONE]":
+            return
+        try:
+            obj = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return
+        self._record_payload(obj)
+
+    def to_attrs(self) -> dict[str, Any]:
+        attrs: dict[str, Any] = {}
+        if self.input_tokens is not None:
+            attrs["gen_ai.usage.input_tokens"] = self.input_tokens
+        if self.output_tokens is not None:
+            attrs["gen_ai.usage.output_tokens"] = self.output_tokens
+        if self.finish_reasons:
+            attrs["gen_ai.response.finish_reasons"] = list(self.finish_reasons)
+        return attrs
 
 
 def _validate_http_url(url: str) -> str:
@@ -1292,6 +1365,10 @@ class CartridgeProxyServer:
         admin_token: str = "",
         allow_remote_admin: bool = False,
         reconcile_on_start: bool = True,
+        telemetry: TelemetryExporter | None = None,
+        events_jsonl: Path | str | None = None,
+        otel_endpoint: str | None = None,
+        service_name: str | None = None,
     ) -> None:
         if not allow_remote_admin and not _is_loopback_host(admin_host):
             raise ValueError(
@@ -1311,6 +1388,16 @@ class CartridgeProxyServer:
         self._admin_token = admin_token.strip()
         self._allow_remote_admin = bool(allow_remote_admin)
         self.reconcile_on_start = reconcile_on_start
+        if telemetry is not None:
+            self.telemetry = telemetry
+            self._owns_telemetry = False
+        else:
+            self.telemetry = TelemetryExporter.from_env(
+                events_jsonl=events_jsonl,
+                otel_endpoint=otel_endpoint,
+                service_name=service_name,
+            )
+            self._owns_telemetry = True
 
         self._backends = [
             VLLMHotSwapBackend(
@@ -1347,6 +1434,10 @@ class CartridgeProxyServer:
             raise RuntimeError("CartridgeProxyServer admin listener is not started.")
         bound_port = int(self._admin_server.server_address[1])
         return f"http://{_format_host_for_url(self.admin_host)}:{bound_port}"
+
+    def _swap_version(self) -> int:
+        with self._routes_lock:
+            return self._swaps
 
     def _get_or_resolve_route(self, route_name: str) -> ResolvedCartridge | None:
         with self._routes_lock:
@@ -1479,126 +1570,210 @@ class CartridgeProxyServer:
                 ):
                     self._write_json(404, {"error": {"message": f"Unsupported endpoint {path}"}})
                     return
-                raw_body, err = _read_request_body(self)
-                if err is not None:
-                    self._write_json(err[0], {"error": {"message": err[1]}})
-                    return
-                assert raw_body is not None
+
+                parent_ctx = parse_traceparent(self.headers.get("traceparent"))
+                trace_id = parent_ctx.trace_id if parent_ctx is not None else new_trace_id()
+                parent_span_id = parent_ctx.span_id if parent_ctx is not None else ""
+                trace_flags = parent_ctx.flags if parent_ctx is not None else "01"
+                span_id = new_span_id()
+                trace_hdr = {"X-WSP-Trace-Id": trace_id}
+                role = (self.headers.get("X-WSP-Role") or "").strip()[:64]
+                start_ns = time.time_ns()
+                t0 = time.monotonic()
+                requested_model = ""
+                cartridge_name = ""
+                status_code = 500
+                error_class = ""
+                tracker = _ResponseUsageTracker()
+
                 try:
-                    parsed = json.loads(raw_body.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    self._write_json(400, {"error": {"message": f"Invalid JSON body: {exc}"}})
-                    return
-                if not isinstance(parsed, dict):
-                    self._write_json(400, {"error": {"message": "Request body must be a JSON object."}})
-                    return
-
-                requested_model = str(parsed.get("model") or proxy.config.base_model)
-                is_lora_route = requested_model != proxy.config.base_model
-                for attempt in range(2):
-                    resolved: ResolvedCartridge | None = None
-                    acquired = False
-                    if is_lora_route:
-                        try:
-                            backend_idx, resolved = proxy._acquire_current_route(requested_model)
-                        except CartridgeSecurityError as exc:
-                            self._write_json(400, {"error": {"message": str(exc), "type": "cartridge_rejected"}})
-                            return
-                        except PoolBusyError as exc:
-                            self._write_json(
-                                429,
-                                {"error": {"message": str(exc), "type": "slots_busy"}},
-                                headers={"Retry-After": "1"},
-                            )
-                            return
-                        except Exception as exc:  # noqa: BLE001
-                            logger.exception("Failed to load LoRA route %r", requested_model)
-                            self._write_json(
-                                502,
-                                {"error": {"message": f"LoRA load failed ({type(exc).__name__}).", "type": "lora_load_error"}},
-                            )
-                            return
-                        if resolved is None:
-                            self._write_json(
-                                404,
-                                {"error": {"message": f"Unknown model or route {requested_model!r}."}},
-                            )
-                            return
-                        acquired = True
-                        parsed["model"] = resolved.lora_name
-                    else:
-                        backend_idx = proxy.pool.pick_backend(None)
-                        parsed["model"] = proxy.config.base_model
-
-                    forward_body = json.dumps(parsed).encode("utf-8")
-                    backend_cfg = proxy.config.backends[backend_idx]
-                    self.connection.settimeout(backend_cfg.timeout_s)
-                    fwd_headers = {
-                        "Content-Type": "application/json",
-                        "Content-Length": str(len(forward_body)),
-                        "Accept-Encoding": "identity",
-                        "Connection": "close",
-                    }
-                    if backend_cfg.api_key and backend_cfg.api_key != "EMPTY":
-                        fwd_headers["Authorization"] = f"Bearer {backend_cfg.api_key}"
-
-                    conn: http.client.HTTPConnection | None = None
-                    resp: http.client.HTTPResponse | None = None
-                    headers_sent = False
-                    reconciled_retry = False
+                    raw_body, err = _read_request_body(self)
+                    if err is not None:
+                        status_code = err[0]
+                        error_class = f"http_{status_code}"
+                        self._write_json(status_code, {"error": {"message": err[1]}}, headers=trace_hdr)
+                        return
+                    assert raw_body is not None
                     try:
-                        conn, target_path = _open_backend_conn(backend_cfg.url, path, backend_cfg.timeout_s)
-                        conn.request("POST", target_path, body=forward_body, headers=fwd_headers)
-                        resp = conn.getresponse()
-                        content_type = resp.getheader("Content-Type", "application/json")
-                        if resp.status == 404 and acquired and resolved is not None and attempt == 0:
-                            # Backend may have restarted and lost its mounted LoRA adapters.
-                            # Confirm via list_models(), invalidate stale slot state, and retry once.
-                            if proxy.pool.release_and_reconcile_if_absent(backend_idx, resolved.lora_name):
-                                acquired = False
-                                reconciled_retry = True
+                        parsed = json.loads(raw_body.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        status_code = 400
+                        error_class = type(exc).__name__
+                        self._write_json(400, {"error": {"message": f"Invalid JSON body: {exc}"}}, headers=trace_hdr)
+                        return
+                    if not isinstance(parsed, dict):
+                        status_code = 400
+                        error_class = "invalid_request"
+                        self._write_json(400, {"error": {"message": "Request body must be a JSON object."}}, headers=trace_hdr)
+                        return
+
+                    requested_model = str(parsed.get("model") or proxy.config.base_model)
+                    is_lora_route = requested_model != proxy.config.base_model
+                    for attempt in range(2):
+                        resolved: ResolvedCartridge | None = None
+                        acquired = False
+                        if is_lora_route:
+                            try:
+                                backend_idx, resolved = proxy._acquire_current_route(requested_model)
+                            except CartridgeSecurityError as exc:
+                                status_code = 400
+                                error_class = "cartridge_rejected"
+                                self._write_json(400, {"error": {"message": str(exc), "type": "cartridge_rejected"}}, headers=trace_hdr)
+                                return
+                            except PoolBusyError as exc:
+                                status_code = 429
+                                error_class = "slots_busy"
+                                self._write_json(
+                                    429,
+                                    {"error": {"message": str(exc), "type": "slots_busy"}},
+                                    headers={**trace_hdr, "Retry-After": "1"},
+                                )
+                                return
+                            except Exception as exc:  # noqa: BLE001
+                                logger.exception("Failed to load LoRA route %r", requested_model)
+                                status_code = 502
+                                error_class = "lora_load_error"
+                                self._write_json(
+                                    502,
+                                    {"error": {"message": f"LoRA load failed ({type(exc).__name__}).", "type": "lora_load_error"}},
+                                    headers=trace_hdr,
+                                )
+                                return
+                            if resolved is None:
+                                status_code = 404
+                                error_class = "unknown_route"
+                                self._write_json(
+                                    404,
+                                    {"error": {"message": f"Unknown model or route {requested_model!r}."}},
+                                    headers=trace_hdr,
+                                )
+                                return
+                            acquired = True
+                            cartridge_name = resolved.lora_name
+                            parsed["model"] = resolved.lora_name
+                        else:
+                            backend_idx = proxy.pool.pick_backend(None)
+                            cartridge_name = "base"
+                            parsed["model"] = proxy.config.base_model
+
+                        forward_body = json.dumps(parsed).encode("utf-8")
+                        backend_cfg = proxy.config.backends[backend_idx]
+                        self.connection.settimeout(backend_cfg.timeout_s)
+                        fwd_headers = {
+                            "Content-Type": "application/json",
+                            "Content-Length": str(len(forward_body)),
+                            "Accept-Encoding": "identity",
+                            "Connection": "close",
+                            "traceparent": format_traceparent(trace_id, span_id, trace_flags),
+                        }
+                        if backend_cfg.api_key and backend_cfg.api_key != "EMPTY":
+                            fwd_headers["Authorization"] = f"Bearer {backend_cfg.api_key}"
+
+                        conn: http.client.HTTPConnection | None = None
+                        resp: http.client.HTTPResponse | None = None
+                        headers_sent = False
+                        reconciled_retry = False
+                        try:
+                            conn, target_path = _open_backend_conn(backend_cfg.url, path, backend_cfg.timeout_s)
+                            conn.request("POST", target_path, body=forward_body, headers=fwd_headers)
+                            resp = conn.getresponse()
+                            content_type = resp.getheader("Content-Type", "application/json")
+                            if resp.status == 404 and acquired and resolved is not None and attempt == 0:
+                                # Backend may have restarted and lost its mounted LoRA adapters.
+                                # Confirm via list_models(), invalidate stale slot state, and retry once.
+                                if proxy.pool.release_and_reconcile_if_absent(backend_idx, resolved.lora_name):
+                                    acquired = False
+                                    reconciled_retry = True
+                            if not reconciled_retry:
+                                status_code = int(resp.status)
+                                if status_code >= 400:
+                                    error_class = f"upstream_http_{status_code}"
+                                if "text/event-stream" in content_type.lower():
+                                    self.send_response(resp.status)
+                                    self.send_header("Content-Type", content_type)
+                                    self.send_header("Cache-Control", "no-cache")
+                                    self.send_header("X-WSP-Trace-Id", trace_id)
+                                    self.send_header("Connection", "close")
+                                    self.end_headers()
+                                    headers_sent = True
+                                    while True:
+                                        chunk = resp.readline(DEFAULT_MAX_SSE_LINE_BYTES)
+                                        if not chunk:
+                                            break
+                                        self.wfile.write(chunk)
+                                        self.wfile.flush()
+                                        tracker.ingest_sse_line(chunk)
+                                else:
+                                    data = resp.read(DEFAULT_MAX_REQUEST_BYTES + 1)
+                                    if len(data) > DEFAULT_MAX_REQUEST_BYTES:
+                                        status_code = 502
+                                        error_class = "response_too_large"
+                                        self._write_json(
+                                            502,
+                                            {"error": {"message": "Upstream response exceeded size cap."}},
+                                            headers=trace_hdr,
+                                        )
+                                        return
+                                    if "json" in content_type.lower():
+                                        tracker.ingest_json(data)
+                                    self.send_response(resp.status)
+                                    self.send_header("Content-Type", content_type)
+                                    self.send_header("Content-Length", str(len(data)))
+                                    self.send_header("X-WSP-Trace-Id", trace_id)
+                                    self.send_header("Connection", "close")
+                                    self.end_headers()
+                                    headers_sent = True
+                                    self.wfile.write(data)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.exception("Upstream proxy error for route %r", requested_model)
+                            error_class = type(exc).__name__
+                            if not headers_sent:
+                                status_code = 502
+                                self._write_json(
+                                    502,
+                                    {"error": {"message": f"Upstream proxy error ({type(exc).__name__}).", "type": "proxy_error"}},
+                                    headers=trace_hdr,
+                                )
+                        finally:
+                            if resp is not None:
+                                resp.close()
+                            if conn is not None:
+                                conn.close()
+                            if acquired and resolved is not None:
+                                proxy.pool.release(backend_idx, resolved.lora_name)
                         if not reconciled_retry:
-                            if "text/event-stream" in content_type.lower():
-                                self.send_response(resp.status)
-                                self.send_header("Content-Type", content_type)
-                                self.send_header("Cache-Control", "no-cache")
-                                self.send_header("Connection", "close")
-                                self.end_headers()
-                                headers_sent = True
-                                while True:
-                                    chunk = resp.readline(DEFAULT_MAX_SSE_LINE_BYTES)
-                                    if not chunk:
-                                        break
-                                    self.wfile.write(chunk)
-                                    self.wfile.flush()
-                            else:
-                                data = resp.read(DEFAULT_MAX_REQUEST_BYTES + 1)
-                                if len(data) > DEFAULT_MAX_REQUEST_BYTES:
-                                    self._write_json(502, {"error": {"message": "Upstream response exceeded size cap."}})
-                                    return
-                                self.send_response(resp.status)
-                                self.send_header("Content-Type", content_type)
-                                self.send_header("Content-Length", str(len(data)))
-                                self.send_header("Connection", "close")
-                                self.end_headers()
-                                headers_sent = True
-                                self.wfile.write(data)
-                    except Exception as exc:  # noqa: BLE001
-                        logger.exception("Upstream proxy error for route %r", requested_model)
-                        if not headers_sent:
-                            self._write_json(
-                                502,
-                                {"error": {"message": f"Upstream proxy error ({type(exc).__name__}).", "type": "proxy_error"}},
-                            )
-                    finally:
-                        if resp is not None:
-                            resp.close()
-                        if conn is not None:
-                            conn.close()
-                        if acquired and resolved is not None:
-                            proxy.pool.release(backend_idx, resolved.lora_name)
-                    if not reconciled_retry:
-                        break
+                            break
+                finally:
+                    attrs: dict[str, Any] = {
+                        "gen_ai.request.model": requested_model,
+                        "wsp.cartridge": cartridge_name,
+                        "wsp.role": role,
+                        "wsp.swap_version": proxy._swap_version(),
+                        "wsp.latency_s": round(time.monotonic() - t0, 6),
+                        "wsp.status_code": status_code,
+                        "trace_id": trace_id,
+                        "span_id": span_id,
+                    }
+                    attrs.update(tracker.to_attrs())
+                    is_err = bool(error_class) or status_code >= 400
+                    if error_class:
+                        attrs["wsp.error_class"] = error_class
+                    span_name = (
+                        "wsp.chat.completions"
+                        if path.endswith("/chat/completions")
+                        else "wsp.completions"
+                    )
+                    proxy.telemetry.emit_span(
+                        name=span_name,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        parent_span_id=parent_span_id,
+                        start_time_ns=start_ns,
+                        attributes=attrs,
+                        kind=SPAN_KIND_SERVER,
+                        status_code=OTLP_STATUS_ERROR if is_err else OTLP_STATUS_OK,
+                        status_message=error_class if is_err else "",
+                    )
 
             def log_message(self, format: str, *args: object) -> None:
                 return None
@@ -1612,12 +1787,16 @@ class CartridgeProxyServer:
         class _AdminHandler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
-            def _write_json(self, code: int, payload: dict[str, Any]) -> None:
+            def _write_json(
+                self, code: int, payload: dict[str, Any], headers: dict[str, str] | None = None
+            ) -> None:
                 raw = json.dumps(payload).encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Connection", "close")
+                for k, v in (headers or {}).items():
+                    self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(raw)
 
@@ -1699,41 +1878,98 @@ class CartridgeProxyServer:
                 if path != "/admin/swap":
                     self._write_json(404, {"error": {"message": f"Unknown admin path {path}"}})
                     return
-                raw_body, err = _read_request_body(self, max_bytes=1 * 1024 * 1024)
-                if err is not None:
-                    self._write_json(err[0], {"error": {"message": err[1]}})
-                    return
-                assert raw_body is not None
+                parent_ctx = parse_traceparent(self.headers.get("traceparent"))
+                trace_id = parent_ctx.trace_id if parent_ctx is not None else new_trace_id()
+                parent_span_id = parent_ctx.span_id if parent_ctx is not None else ""
+                span_id = new_span_id()
+                trace_hdr = {"X-WSP-Trace-Id": trace_id}
+                start_ns = time.time_ns()
+                t0 = time.monotonic()
+                route_name = ""
+                cartridge_name = ""
+                old_lora = ""
+                swapped = False
+                status_code = 500
+                error_class = ""
                 try:
-                    parsed = json.loads(raw_body.decode("utf-8"))
-                    if not isinstance(parsed, dict):
-                        raise ValueError("Body must be a JSON object.")
-                    route_name = str(parsed.get("route") or "").strip()
-                    spec = RouteSpec(
-                        name=route_name,
-                        path=str(parsed.get("path") or "").strip(),
-                        recipe=str(parsed.get("recipe") or "").strip(),
-                        uri=str(parsed.get("uri") or "").strip(),
+                    raw_body, err = _read_request_body(self, max_bytes=1 * 1024 * 1024)
+                    if err is not None:
+                        status_code = err[0]
+                        error_class = f"http_{status_code}"
+                        self._write_json(status_code, {"error": {"message": err[1]}}, headers=trace_hdr)
+                        return
+                    assert raw_body is not None
+                    try:
+                        parsed = json.loads(raw_body.decode("utf-8"))
+                        if not isinstance(parsed, dict):
+                            raise ValueError("Body must be a JSON object.")
+                        route_name = str(parsed.get("route") or "").strip()
+                        spec = RouteSpec(
+                            name=route_name,
+                            path=str(parsed.get("path") or "").strip(),
+                            recipe=str(parsed.get("recipe") or "").strip(),
+                            uri=str(parsed.get("uri") or "").strip(),
+                        )
+                    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                        status_code = 400
+                        error_class = type(exc).__name__
+                        self._write_json(400, {"error": {"message": str(exc)}}, headers=trace_hdr)
+                        return
+                    try:
+                        res = proxy.swap_route(route_name, spec)
+                    except PoolBusyError as exc:
+                        status_code = 429
+                        error_class = "slots_busy"
+                        self._write_json(429, {"error": {"message": str(exc), "type": "slots_busy"}}, headers=trace_hdr)
+                        return
+                    except CartridgeSecurityError as exc:
+                        status_code = 400
+                        error_class = "cartridge_rejected"
+                        self._write_json(400, {"error": {"message": str(exc), "type": "cartridge_rejected"}}, headers=trace_hdr)
+                        return
+                    except Exception as exc:  # noqa: BLE001
+                        logger.exception("Admin swap failed for route %r", route_name)
+                        status_code = 502
+                        error_class = "swap_error"
+                        self._write_json(
+                            502,
+                            {"error": {"message": f"Swap failed ({type(exc).__name__}).", "type": "swap_error"}},
+                            headers=trace_hdr,
+                        )
+                        return
+                    status_code = 200
+                    swapped = bool(res.get("swapped"))
+                    cartridge_name = str(res.get("new_lora") or res.get("lora_name") or "")
+                    old_lora = str(res.get("old_lora") or "")
+                    self._write_json(200, res, headers=trace_hdr)
+                finally:
+                    attrs: dict[str, Any] = {
+                        "gen_ai.request.model": route_name,
+                        "wsp.cartridge": cartridge_name,
+                        "wsp.role": "admin",
+                        "wsp.route": route_name,
+                        "wsp.swapped": swapped,
+                        "wsp.old_lora": old_lora,
+                        "wsp.swap_version": proxy._swap_version(),
+                        "wsp.latency_s": round(time.monotonic() - t0, 6),
+                        "wsp.status_code": status_code,
+                        "trace_id": trace_id,
+                        "span_id": span_id,
+                    }
+                    is_err = bool(error_class) or status_code >= 400
+                    if error_class:
+                        attrs["wsp.error_class"] = error_class
+                    proxy.telemetry.emit_span(
+                        name="wsp.admin.swap",
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        parent_span_id=parent_span_id,
+                        start_time_ns=start_ns,
+                        attributes=attrs,
+                        kind=SPAN_KIND_SERVER,
+                        status_code=OTLP_STATUS_ERROR if is_err else OTLP_STATUS_OK,
+                        status_message=error_class if is_err else "",
                     )
-                except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-                    self._write_json(400, {"error": {"message": str(exc)}})
-                    return
-                try:
-                    res = proxy.swap_route(route_name, spec)
-                except PoolBusyError as exc:
-                    self._write_json(429, {"error": {"message": str(exc), "type": "slots_busy"}})
-                    return
-                except CartridgeSecurityError as exc:
-                    self._write_json(400, {"error": {"message": str(exc), "type": "cartridge_rejected"}})
-                    return
-                except Exception as exc:  # noqa: BLE001
-                    logger.exception("Admin swap failed for route %r", route_name)
-                    self._write_json(
-                        502,
-                        {"error": {"message": f"Swap failed ({type(exc).__name__}).", "type": "swap_error"}},
-                    )
-                    return
-                self._write_json(200, res)
 
             def log_message(self, format: str, *args: object) -> None:
                 return None
@@ -1776,3 +2012,7 @@ class CartridgeProxyServer:
         for t in self._threads:
             t.join(timeout=5)
         self._threads = []
+        if self._owns_telemetry:
+            self.telemetry.close()
+        else:
+            self.telemetry.flush()

@@ -1,0 +1,877 @@
+"""Offline unit tests for OpenTelemetry export, proxy instrumentation, and live steward."""
+from __future__ import annotations
+
+import http.server
+import json
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from wsp_evolve.live_steward import (
+    BoardAlertClient,
+    CanaryResult,
+    DriftDetector,
+    GMMOutlierDetector,
+    LiveRecipeSteward,
+    MutationBounds,
+    TelemetryWatcher,
+    TurnObservation,
+    clamp_recipe_mutation,
+)
+from wsp_evolve.proxy import (
+    BackendConfig,
+    CartridgeProxyServer,
+    CartridgeResolver,
+    ProxyConfig,
+    RouteSpec,
+)
+from wsp_evolve.schema import BaseModelSpec, DonorSpec, LayerProfileSpec, RecipeSpec
+from wsp_evolve.telemetry import (
+    OTLP_STATUS_ERROR,
+    OTLP_STATUS_OK,
+    SpanRecord,
+    TelemetryExporter,
+    format_traceparent,
+    new_span_id,
+    new_trace_id,
+    parse_traceparent,
+    resolve_otlp_traces_url,
+)
+
+
+def _make_dummy_cartridge(directory: Path, marker: str = "v1") -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    save_file(
+        {"base_model.model.layer.0.lora_A.weight": torch.zeros((4, 8), dtype=torch.float16)},
+        str(directory / "adapter_model.safetensors"),
+    )
+    (directory / "adapter_config.json").write_text(
+        json.dumps({"r": 4, "lora_alpha": 4, "marker": marker}),
+        encoding="utf-8",
+    )
+    return directory
+
+
+def _make_sample_recipe(slug: str = "test/demo-r4") -> RecipeSpec:
+    return RecipeSpec(
+        slug=slug,
+        title="Demo recipe",
+        description="Unit test recipe",
+        base_model=BaseModelSpec(model_id="mock/base", num_layers=4),
+        max_rank=4,
+        global_alpha=1.0,
+        donors=[
+            DonorSpec(
+                name="donor-a",
+                model_id="mock/donor-a",
+                weight=0.8,
+                band_weights={"0:4": 1.0},
+                layer_profile=LayerProfileSpec(kind="ramp", start=0.5, end=1.0),
+            )
+        ],
+    )
+
+
+class _MockCollector:
+    """Minimal HTTP server capturing POSTed JSON payloads (OTLP, board alerts, or chat)."""
+
+    def __init__(self, *, status: int = 200, response_body: dict[str, Any] | None = None, delay_s: float = 0.0) -> None:
+        self.status = status
+        self.response_body = response_body if response_body is not None else {"ok": True}
+        self.delay_s = delay_s
+        self.lock = threading.Lock()
+        self.requests: list[tuple[str, dict[str, Any], dict[str, str]]] = []
+        self._server: http.server.ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def base_url(self) -> str:
+        assert self._server is not None
+        return f"http://127.0.0.1:{self._server.server_address[1]}"
+
+    def __enter__(self) -> _MockCollector:
+        collector = self
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                raw = self.rfile.read(length) if length else b"{}"
+                if collector.delay_s > 0:
+                    time.sleep(collector.delay_s)
+                payload = json.loads(raw.decode("utf-8"))
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                with collector.lock:
+                    collector.requests.append((self.path, payload, hdrs))
+                out = json.dumps(collector.response_body).encode("utf-8")
+                self.send_response(collector.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(out)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return None
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        del exc
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+
+
+class _TelemetryMockVLLM:
+    """Mock OpenAI-compatible multi-LoRA backend recording inbound traceparent headers."""
+
+    def __init__(self, base_model: str = "mock-base") -> None:
+        self.base_model = base_model
+        self.lock = threading.Lock()
+        self.loaded: dict[str, str] = {}
+        self.seen_traceparents: list[str | None] = []
+        self._server: http.server.ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def url(self) -> str:
+        assert self._server is not None
+        return f"http://127.0.0.1:{self._server.server_address[1]}/v1"
+
+    def __enter__(self) -> _TelemetryMockVLLM:
+        mock = self
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def _reply(self, code: int, payload: dict[str, Any]) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                if self.path.rstrip("/") == "/v1/models":
+                    with mock.lock:
+                        data = [{"id": mock.base_model}] + [{"id": k} for k in sorted(mock.loaded)]
+                    self._reply(200, {"object": "list", "data": data})
+                    return
+                self._reply(404, {"error": "not found"})
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                path = self.path.rstrip("/")
+                if path == "/v1/load_lora_adapter":
+                    with mock.lock:
+                        mock.loaded[body["lora_name"]] = body["lora_path"]
+                    self._reply(200, {"status": "loaded"})
+                    return
+                if path == "/v1/unload_lora_adapter":
+                    with mock.lock:
+                        mock.loaded.pop(body["lora_name"], None)
+                    self._reply(200, {"status": "unloaded"})
+                    return
+                if path in ("/v1/chat/completions", "/v1/completions"):
+                    with mock.lock:
+                        mock.seen_traceparents.append(self.headers.get("traceparent"))
+                    model = body.get("model", "")
+                    if body.get("force_error"):
+                        self._reply(500, {"error": "synthetic failure"})
+                        return
+                    if body.get("stream"):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        chunk1 = {
+                            "model": model,
+                            "choices": [{"index": 0, "delta": {"content": "hel"}, "finish_reason": None}],
+                        }
+                        chunk2 = {
+                            "model": model,
+                            "choices": [{"index": 0, "delta": {"content": "lo"}, "finish_reason": "length"}],
+                            "usage": {"prompt_tokens": 11, "completion_tokens": 23, "total_tokens": 34},
+                        }
+                        self.wfile.write(f"data: {json.dumps(chunk1)}\n\n".encode("utf-8"))
+                        self.wfile.write(f"data: {json.dumps(chunk2)}\n\n".encode("utf-8"))
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                        return
+                    if path == "/v1/completions":
+                        self._reply(
+                            200,
+                            {
+                                "model": model,
+                                "choices": [{"text": "done", "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 7, "completion_tokens": 5, "total_tokens": 12},
+                            },
+                        )
+                        return
+                    self._reply(
+                        200,
+                        {
+                            "model": model,
+                            "choices": [{"message": {"content": f"ok:{model}"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16},
+                        },
+                    )
+                    return
+                self._reply(404, {"error": "not found"})
+
+            def log_message(self, format: str, *args: object) -> None:
+                return None
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        del exc
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+
+
+def _http_post_json(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, Any], dict[str, str]]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", **(headers or {})},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8")), {k.lower(): v for k, v in resp.headers.items()}
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8")), {k.lower(): v for k, v in exc.headers.items()}
+
+
+def _http_post_raw(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str] | None = None,
+) -> tuple[int, bytes, dict[str, str]]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", **(headers or {})},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return resp.status, resp.read(), {k.lower(): v for k, v in resp.headers.items()}
+
+
+# ---------------------------------------------------------------------------
+# telemetry.py tests
+# ---------------------------------------------------------------------------
+
+
+def test_traceparent_parse_and_format() -> None:
+    tid = new_trace_id()
+    sid = new_span_id()
+    hdr = format_traceparent(tid, sid)
+    assert hdr == f"00-{tid}-{sid}-01"
+
+    parsed = parse_traceparent(hdr.upper())
+    assert parsed is not None
+    assert parsed.trace_id == tid
+    assert parsed.span_id == sid
+    assert parsed.flags == "01"
+
+    assert parse_traceparent(None) is None
+    assert parse_traceparent("") is None
+    assert parse_traceparent("invalid") is None
+    assert parse_traceparent(f"ff-{tid}-{sid}-01") is None
+    assert parse_traceparent(f"00-{'0' * 32}-{sid}-01") is None
+    assert parse_traceparent(f"00-{tid}-{'0' * 16}-01") is None
+
+    with pytest.raises(ValueError):
+        format_traceparent("0" * 32, sid)
+    with pytest.raises(ValueError):
+        format_traceparent(tid, "0" * 16)
+    with pytest.raises(ValueError):
+        format_traceparent(tid, sid, flags="zzz")
+
+
+def test_resolve_otlp_traces_url() -> None:
+    assert resolve_otlp_traces_url("") == ""
+    assert resolve_otlp_traces_url(None) == ""
+    assert resolve_otlp_traces_url("http://127.0.0.1:4318") == "http://127.0.0.1:4318/v1/traces"
+    assert resolve_otlp_traces_url("http://127.0.0.1:4318/") == "http://127.0.0.1:4318/v1/traces"
+    assert resolve_otlp_traces_url("http://127.0.0.1:4318/v1/traces") == "http://127.0.0.1:4318/v1/traces"
+    assert resolve_otlp_traces_url("http://127.0.0.1:4318/otel/v1/traces/") == "http://127.0.0.1:4318/otel/v1/traces"
+    with pytest.raises(ValueError):
+        resolve_otlp_traces_url("ftp://example.com:4318")
+
+
+def test_otlp_export_and_jsonl_mirror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    jsonl_path = tmp_path / "events.jsonl"
+    with _MockCollector() as collector:
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.base_url)
+        monkeypatch.setenv("OTEL_SERVICE_NAME", "test-wsp-svc")
+        with TelemetryExporter.from_env(events_jsonl=jsonl_path, flush_interval_s=0.05) as exp:
+            assert exp.otlp_enabled
+            tid = new_trace_id()
+            psid = new_span_id()
+            sid = new_span_id()
+            now_ns = time.time_ns()
+            ok = exp.emit_span(
+                name="wsp.chat.completions",
+                trace_id=tid,
+                span_id=sid,
+                parent_span_id=psid,
+                start_time_ns=now_ns - 5_000_000,
+                end_time_ns=now_ns,
+                attributes={
+                    "gen_ai.request.model": "demo-route",
+                    "gen_ai.usage.input_tokens": 12,
+                    "gen_ai.usage.output_tokens": 34,
+                    "gen_ai.response.finish_reasons": ["stop"],
+                    "wsp.latency_s": 0.005,
+                    "wsp.swapped": True,
+                },
+                status_code=OTLP_STATUS_OK,
+            )
+            assert ok
+            assert exp.flush(timeout_s=5.0)
+            stats = exp.stats()
+            assert stats["exported_count"] == 1
+            assert stats["dropped_count"] == 0
+            assert stats["jsonl_written_count"] == 1
+
+    assert len(collector.requests) == 1
+    path, payload, _ = collector.requests[0]
+    assert path == "/v1/traces"
+    rs = payload["resourceSpans"][0]
+    assert rs["resource"]["attributes"] == [
+        {"key": "service.name", "value": {"stringValue": "test-wsp-svc"}}
+    ]
+    span = rs["scopeSpans"][0]["spans"][0]
+    assert span["traceId"] == tid
+    assert span["spanId"] == sid
+    assert span["parentSpanId"] == psid
+    attr_map = {a["key"]: a["value"] for a in span["attributes"]}
+    assert attr_map["gen_ai.request.model"] == {"stringValue": "demo-route"}
+    assert attr_map["gen_ai.usage.input_tokens"] == {"intValue": "12"}
+    assert attr_map["wsp.latency_s"] == {"doubleValue": 0.005}
+    assert attr_map["wsp.swapped"] == {"boolValue": True}
+    assert attr_map["gen_ai.response.finish_reasons"] == {"arrayValue": {"values": [{"stringValue": "stop"}]}}
+
+    lines = [json.loads(ln) for ln in jsonl_path.read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == 1
+    assert lines[0]["trace_id"] == tid
+    assert lines[0]["span_id"] == sid
+    assert lines[0]["gen_ai.usage.output_tokens"] == 34
+
+
+def test_otlp_collector_down_drops_without_blocking(tmp_path: Path) -> None:
+    jsonl_path = tmp_path / "events.jsonl"
+    # Slow/failing collector causes bounded queue to fill and drop non-blockingly.
+    with _MockCollector(status=503, delay_s=0.15) as collector:
+        exp = TelemetryExporter(
+            otlp_endpoint=f"{collector.base_url}/v1/traces",
+            events_jsonl=jsonl_path,
+            max_queue_size=2,
+            batch_size=2,
+            flush_interval_s=0.05,
+            export_timeout_s=0.5,
+        )
+        t0 = time.monotonic()
+        results = [
+            exp.emit(
+                SpanRecord(
+                    name="wsp.chat.completions",
+                    trace_id=new_trace_id(),
+                    span_id=new_span_id(),
+                    start_time_ns=time.time_ns(),
+                    end_time_ns=time.time_ns(),
+                    attributes={"idx": i},
+                )
+            )
+            for i in range(25)
+        ]
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0
+        assert not all(results)
+        exp.flush(timeout_s=3.0)
+        stats = exp.stats()
+        exp.close(timeout_s=1.0)
+        assert stats["dropped_count"] > 0
+        assert stats["export_error_count"] > 0
+        assert stats["jsonl_written_count"] == 25
+
+
+def test_jsonl_thread_safety(tmp_path: Path) -> None:
+    jsonl_path = tmp_path / "concurrent.jsonl"
+    exp = TelemetryExporter(events_jsonl=jsonl_path)
+
+    def _emit(i: int) -> None:
+        exp.emit_span(
+            name="wsp.test",
+            trace_id=new_trace_id(),
+            span_id=new_span_id(),
+            start_time_ns=time.time_ns(),
+            attributes={"i": i},
+            status_code=OTLP_STATUS_ERROR if i % 2 else OTLP_STATUS_OK,
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_emit, range(80)))
+    exp.close()
+
+    rows = [json.loads(ln) for ln in jsonl_path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 80
+    assert {r["i"] for r in rows} == set(range(80))
+
+
+# ---------------------------------------------------------------------------
+# Proxy instrumentation tests
+# ---------------------------------------------------------------------------
+
+
+def test_proxy_telemetry_chat_completions_sse_and_swap(tmp_path: Path) -> None:
+    cart_v1 = _make_dummy_cartridge(tmp_path / "cart_v1", marker="v1")
+    cart_v2 = _make_dummy_cartridge(tmp_path / "cart_v2", marker="v2")
+    jsonl_path = tmp_path / "proxy_events.jsonl"
+    resolver = CartridgeResolver(tmp_path / "cache")
+
+    with _MockCollector() as collector, _TelemetryMockVLLM() as backend:
+        cfg = ProxyConfig(
+            base_model="mock-base",
+            backends=(BackendConfig(url=backend.url, max_loras=4),),
+            routes={"coder": RouteSpec(name="coder", path=str(cart_v1))},
+        )
+        with CartridgeProxyServer(
+            cfg,
+            resolver,
+            port=0,
+            admin_port=0,
+            events_jsonl=jsonl_path,
+            otel_endpoint=collector.base_url,
+            service_name="wsp-proxy-test",
+        ) as srv:
+            inbound_tid = new_trace_id()
+            inbound_sid = new_span_id()
+            inbound_tp = format_traceparent(inbound_tid, inbound_sid)
+
+            # 1) Non-streaming chat completion with inbound traceparent + role header
+            code, body, hdrs = _http_post_json(
+                f"{srv.url}/chat/completions",
+                {"model": "coder", "messages": [{"role": "user", "content": "hi"}]},
+                headers={"traceparent": inbound_tp, "X-WSP-Role": "solver"},
+            )
+            assert code == 200
+            assert hdrs["x-wsp-trace-id"] == inbound_tid
+            assert backend.seen_traceparents[-1] is not None
+            fwd_ctx = parse_traceparent(backend.seen_traceparents[-1])
+            assert fwd_ctx is not None
+            assert fwd_ctx.trace_id == inbound_tid
+            assert fwd_ctx.span_id != inbound_sid
+            assert body["choices"][0]["message"]["content"].startswith("ok:coder-")
+
+            # 2) Non-streaming /v1/completions
+            code, _, hdrs = _http_post_json(
+                f"{srv.url}/completions",
+                {"model": "mock-base", "prompt": "hi"},
+            )
+            assert code == 200
+            assert len(hdrs["x-wsp-trace-id"]) == 32
+
+            # 3) SSE streaming chat completion (usage + finish_reason without corrupting framing)
+            code, raw_sse, hdrs = _http_post_raw(
+                f"{srv.url}/chat/completions",
+                {"model": "coder", "stream": True, "messages": [{"role": "user", "content": "stream"}]},
+            )
+            assert code == 200
+            assert "text/event-stream" in hdrs["content-type"]
+            assert len(hdrs["x-wsp-trace-id"]) == 32
+            sse_text = raw_sse.decode("utf-8")
+            assert sse_text.endswith("data: [DONE]\n\n")
+            data_lines = [ln for ln in sse_text.splitlines() if ln.startswith("data: ") and ln != "data: [DONE]"]
+            assert len(data_lines) == 2
+            assert json.loads(data_lines[0][6:])["choices"][0]["delta"]["content"] == "hel"
+            assert json.loads(data_lines[1][6:])["choices"][0]["delta"]["content"] == "lo"
+
+            # 4) Error paths: unknown route (404) and upstream 500
+            code, _, hdrs = _http_post_json(
+                f"{srv.url}/chat/completions",
+                {"model": "does-not-exist", "messages": []},
+            )
+            assert code == 404
+            assert len(hdrs["x-wsp-trace-id"]) == 32
+
+            code, _, _ = _http_post_json(
+                f"{srv.url}/chat/completions",
+                {"model": "mock-base", "force_error": True, "messages": []},
+            )
+            assert code == 500
+
+            # 5) Admin swap emits span and increments swap version
+            code, swap_res, hdrs = _http_post_json(
+                f"{srv.admin_url}/admin/swap",
+                {"route": "coder", "path": str(cart_v2)},
+            )
+            assert code == 200
+            assert swap_res["swapped"] is True
+            assert len(hdrs["x-wsp-trace-id"]) == 32
+
+            assert srv.telemetry.flush(timeout_s=5.0)
+
+    events = [json.loads(ln) for ln in jsonl_path.read_text(encoding="utf-8").splitlines()]
+    assert len(events) == 6
+
+    chat_ev, comp_ev, sse_ev, miss_ev, err_ev, swap_ev = events
+    assert chat_ev["name"] == "wsp.chat.completions"
+    assert chat_ev["trace_id"] == inbound_tid
+    assert chat_ev["gen_ai.request.model"] == "coder"
+    assert chat_ev["gen_ai.usage.input_tokens"] == 10
+    assert chat_ev["gen_ai.usage.output_tokens"] == 6
+    assert chat_ev["gen_ai.response.finish_reasons"] == ["stop"]
+    assert chat_ev["wsp.cartridge"].startswith("coder-")
+    assert chat_ev["wsp.role"] == "solver"
+    assert chat_ev["wsp.swap_version"] == 0
+    assert chat_ev["wsp.status_code"] == 200
+    assert chat_ev["wsp.latency_s"] >= 0.0
+
+    assert comp_ev["name"] == "wsp.completions"
+    assert comp_ev["wsp.cartridge"] == "base"
+    assert comp_ev["gen_ai.usage.input_tokens"] == 7
+    assert comp_ev["gen_ai.usage.output_tokens"] == 5
+
+    assert sse_ev["name"] == "wsp.chat.completions"
+    assert sse_ev["gen_ai.usage.input_tokens"] == 11
+    assert sse_ev["gen_ai.usage.output_tokens"] == 23
+    assert sse_ev["gen_ai.response.finish_reasons"] == ["length"]
+
+    assert miss_ev["wsp.status_code"] == 404
+    assert miss_ev["wsp.error_class"] == "unknown_route"
+    assert err_ev["wsp.status_code"] == 500
+    assert err_ev["wsp.error_class"] == "upstream_http_500"
+
+    assert swap_ev["name"] == "wsp.admin.swap"
+    assert swap_ev["wsp.swapped"] is True
+    assert swap_ev["wsp.swap_version"] == 1
+    assert swap_ev["wsp.status_code"] == 200
+    assert swap_ev["wsp.role"] == "admin"
+
+    # Verify collector received spans via OTLP/HTTP JSON
+    exported_total = sum(len(req[1]["resourceSpans"][0]["scopeSpans"][0]["spans"]) for req in collector.requests)
+    assert exported_total == 6
+
+
+# ---------------------------------------------------------------------------
+# live_steward.py tests
+# ---------------------------------------------------------------------------
+
+
+def test_drift_detector_healthy_silence_and_trips() -> None:
+    det = DriftDetector(
+        warmup=8,
+        truncation_threshold=1.5,
+        score_delta_threshold=1.0,
+        tokens_threshold=300.0,
+        error_conc_threshold=1.5,
+    )
+    # Healthy stream stays completely silent.
+    for i in range(60):
+        ev = det.update(
+            TurnObservation(
+                trace_id=f"ok-{i}",
+                completion_tokens=150.0,
+                latency_s=0.4,
+                score_delta=0.02,
+                truncated=False,
+                tokens_per_eval=150.0,
+                error_class="",
+            )
+        )
+        assert not ev.triggered
+
+    # Surge in truncation trips truncation_rate.
+    tripped = []
+    for i in range(15):
+        ev = det.update(
+            TurnObservation(
+                trace_id=f"trunc-{i}",
+                completion_tokens=150.0,
+                score_delta=0.02,
+                truncated=True,
+                tokens_per_eval=150.0,
+            )
+        )
+        if ev.triggered:
+            tripped.extend(ev.metrics)
+            assert ev.trace_ids
+    assert "truncation_rate" in tripped
+
+    # Score drop trips score_delta.
+    det.reset()
+    for i in range(12):
+        det.update(TurnObservation(trace_id=f"b-{i}", score_delta=0.1, tokens_per_eval=100.0))
+    score_trips = [
+        det.update(TurnObservation(trace_id=f"s-{i}", score_delta=-0.5, tokens_per_eval=100.0))
+        for i in range(12)
+    ]
+    assert any("score_delta" in ev.metrics for ev in score_trips)
+
+    # Token surge trips tokens_per_eval.
+    det.reset()
+    for i in range(12):
+        det.update(TurnObservation(trace_id=f"tb-{i}", score_delta=0.0, tokens_per_eval=100.0))
+    tok_trips = [
+        det.update(TurnObservation(trace_id=f"tk-{i}", score_delta=0.0, tokens_per_eval=500.0))
+        for i in range(12)
+    ]
+    assert any("tokens_per_eval" in ev.metrics for ev in tok_trips)
+
+    # Error class concentration trips error_class_concentration.
+    det.reset()
+    for i in range(12):
+        det.update(TurnObservation(trace_id=f"eb-{i}", error_class=""))
+    err_trips = [
+        det.update(TurnObservation(trace_id=f"er-{i}", error_class="slots_busy"))
+        for i in range(20)
+    ]
+    assert any("error_class_concentration" in ev.metrics for ev in err_trips)
+    hit = next(ev for ev in err_trips if "error_class_concentration" in ev.metrics)
+    assert hit.details["error_class_concentration"]["dominant_error_class"] == "slots_busy"
+
+
+def test_gmm_outlier_detector_graduation_and_zero_variance() -> None:
+    rng = np.random.default_rng(7)
+    gmm = GMMOutlierDetector(n_components=3, min_samples=50, z_threshold=3.5)
+
+    for i in range(49):
+        cluster = 0 if i % 2 == 0 else 1
+        base = np.array([120.0, 0.35, 0.05, 0.2]) if cluster == 0 else np.array([260.0, 0.75, 0.12, 0.45])
+        pt = base + rng.normal(0.0, [8.0, 0.03, 0.02, 0.03])
+        res = gmm.observe(TurnObservation(str(i), float(pt[0]), float(pt[1]), float(pt[2]), float(pt[3])))
+        assert not res.ready
+        assert not res.is_outlier
+
+    # 50th turn graduates the detector automatically.
+    res50 = gmm.observe(TurnObservation("49", 122.0, 0.36, 0.05, 0.21))
+    assert res50.ready
+    assert not res50.is_outlier
+
+    # Extreme 4D outlier is flagged.
+    outlier = gmm.observe(TurnObservation("anom", 2500.0, 12.0, -1.5, 2.8))
+    assert outlier.ready
+    assert outlier.is_outlier
+    assert outlier.log_likelihood is not None and outlier.threshold is not None
+    assert outlier.log_likelihood < outlier.threshold
+
+    # Degenerate zero-variance features never yield NaN/Inf/exceptions.
+    deg = GMMOutlierDetector(n_components=2, min_samples=50)
+    for i in range(50):
+        r = deg.observe(TurnObservation(f"z-{i}", 100.0, 0.5, 0.0, 0.0))
+    assert r.ready
+    assert r.log_likelihood is not None and np.isfinite(r.log_likelihood)
+    assert not r.is_outlier
+
+
+def test_board_alert_client_silence_and_cooldown() -> None:
+    now = [100.0]
+    with _MockCollector() as board:
+        client = BoardAlertClient(
+            f"{board.base_url}/channels/telemetry/messages",
+            cooldown_s=60.0,
+            clock=lambda: now[0],
+        )
+        # Healthy runs produce zero HTTP requests.
+        assert client.maybe_alert(triggered=False, summary="ok") is False
+        assert len(board.requests) == 0
+
+        # First trip posts with trace IDs.
+        assert client.maybe_alert(triggered=True, summary="drift!", trace_ids=["t1", "t2", "t1"]) is True
+        assert len(board.requests) == 1
+        assert "t1,t2" in board.requests[0][1]["body"]
+
+        # Suppressed during cooldown.
+        now[0] += 30.0
+        assert client.maybe_alert(triggered=True, summary="still drifting") is False
+        assert len(board.requests) == 1
+        assert client.suppressed_count == 1
+
+        # Fires again after cooldown expires.
+        now[0] += 35.0
+        assert client.maybe_alert(triggered=True, summary="drift persisted", trace_ids=["t3"]) is True
+        assert len(board.requests) == 2
+
+
+def test_clamp_recipe_mutation_bounds() -> None:
+    base = _make_sample_recipe()
+    wild = base.model_copy(
+        update={
+            "global_alpha": 2.9,
+            "donors": [
+                base.donors[0].model_copy(
+                    update={
+                        "weight": 2.9,
+                        "layer_profile": LayerProfileSpec(kind="ramp", start=0.0, end=2.5),
+                    }
+                )
+            ],
+        }
+    )
+    clamped = clamp_recipe_mutation(base, wild, MutationBounds(max_weight_step=0.2, max_alpha_step=0.15, max_ramp_step=0.1))
+    assert clamped.global_alpha == pytest.approx(1.15)
+    assert clamped.donors[0].weight == pytest.approx(1.0)
+    prof = clamped.donors[0].layer_profile
+    assert isinstance(prof, LayerProfileSpec)
+    assert prof.start == pytest.approx(0.4)
+    assert prof.end == pytest.approx(1.1)
+
+
+def test_live_steward_accept_reject_and_rollback(tmp_path: Path) -> None:
+    base = _make_sample_recipe()
+    v1_dir = _make_dummy_cartridge(tmp_path / "v1", marker="v1")
+    swaps: list[tuple[str, Path]] = []
+
+    def _compile_stub(recipe: RecipeSpec, out_dir: Path) -> Path:
+        return _make_dummy_cartridge(out_dir, marker=f"w={recipe.donors[0].weight}")
+
+    def _swap_stub(route: str, path: Path) -> dict[str, Any]:
+        swaps.append((route, path))
+        return {"swapped": True, "route": route, "path": str(path)}
+
+    # 1) Reject: canary does not beat baseline -> NO swap, JSON report persisted.
+    steward = LiveRecipeSteward(
+        base_recipe=base,
+        proxy_admin_url="http://127.0.0.1:8082",
+        route_name="coder",
+        report_dir=tmp_path / "reports",
+        current_cartridge_path=v1_dir,
+        compile_fn=_compile_stub,
+        swap_fn=_swap_stub,
+        canary_fn=lambda _b, _c, _p: CanaryResult(baseline_score=0.70, candidate_score=0.68),
+    )
+    d_rej = steward.step({"metrics": ["score_delta"], "trace_ids": ["t-rej"]})
+    assert d_rej.decision == "rejected"
+    assert swaps == []
+    assert json.loads(d_rej.report_path.read_text(encoding="utf-8"))["decision"] == "rejected"
+    assert steward.version == 1
+
+    # 2) Accept: canary beats baseline -> swaps to v2, updates version, persists report.
+    steward.canary_fn = lambda _b, _c, _p: CanaryResult(baseline_score=0.70, candidate_score=0.78)
+    d_acc = steward.step({"metrics": ["score_delta"], "trace_ids": ["t-acc"]})
+    assert d_acc.decision == "accepted"
+    assert len(swaps) == 1
+    assert steward.version == 2
+    assert json.loads(d_acc.report_path.read_text(encoding="utf-8"))["decision"] == "accepted"
+    v2_path = swaps[0][1]
+
+    # 3) Failed post-swap smoke -> automatic rollback to v2 (previous accepted).
+    steward.smoke_fn = lambda _route: False
+    d_rb = steward.step({"metrics": ["truncation_rate"], "trace_ids": ["t-rb"]})
+    assert d_rb.decision == "rolled_back"
+    assert d_rb.reason == "post_swap_smoke_failed"
+    assert d_rb.rollback_ok is True
+    assert len(swaps) == 3
+    assert swaps[-1][1] == v2_path
+    assert steward.version == 2
+
+    # 4) Swap exception -> attempts rollback to previous accepted path.
+    calls = {"n": 0}
+
+    def _flaky_swap(route: str, path: Path) -> dict[str, Any]:
+        calls["n"] += 1
+        swaps.append((route, path))
+        if calls["n"] == 1:
+            raise RuntimeError("proxy unavailable")
+        return {"swapped": True, "route": route, "path": str(path)}
+
+    steward.swap_fn = _flaky_swap
+    steward.smoke_fn = None
+    d_err = steward.step({"metrics": ["score_delta"]})
+    assert d_err.decision == "rolled_back"
+    assert d_err.reason == "swap_failed"
+    assert d_err.rollback_ok is True
+    assert swaps[-1][1] == v2_path
+
+
+def test_live_steward_http_proposer_and_watcher_tail(tmp_path: Path) -> None:
+    base = _make_sample_recipe()
+    proposed_yaml = (
+        "schema_version: wsp-recipe/v1\n"
+        "slug: test/demo-r4\n"
+        "title: Demo recipe\n"
+        "description: Unit test recipe\n"
+        "base_model:\n  model_id: mock/base\n  num_layers: 4\n"
+        "max_rank: 4\n"
+        "global_alpha: 1.0\n"
+        "donors:\n"
+        "  - name: donor-a\n    model_id: mock/donor-a\n    weight: 1.9\n"
+        "    band_weights:\n      '0:4': 1.0\n"
+    )
+    mock_resp = {"choices": [{"message": {"content": proposed_yaml}}]}
+    jsonl_path = tmp_path / "events.jsonl"
+    swaps: list[Path] = []
+    with _MockCollector(response_body=mock_resp) as llm:
+        steward = LiveRecipeSteward(
+            base_recipe=base,
+            proxy_admin_url="http://127.0.0.1:8082",
+            route_name="coder",
+            report_dir=tmp_path / "reports",
+            proposer_url=f"{llm.base_url}/v1",
+            proposer_model="local-proposer",
+            compile_fn=lambda r, d: _make_dummy_cartridge(d, marker=str(r.donors[0].weight)),
+            swap_fn=lambda _rt, p: (swaps.append(p), {"swapped": True})[1],
+            canary_fn=lambda _b, cand, _p: CanaryResult(
+                baseline_score=0.5,
+                candidate_score=0.6,
+                details={"proposed_weight": cand.donors[0].weight},
+            ),
+        )
+        watcher = TelemetryWatcher(
+            drift_detector=DriftDetector(warmup=4, truncation_threshold=1.0),
+            steward=steward,
+        )
+        lines = []
+        for i in range(4):
+            lines.append(json.dumps({"name": "wsp.chat.completions", "trace_id": f"ok-{i}", "gen_ai.response.finish_reasons": ["stop"]}))
+        for i in range(6):
+            lines.append(json.dumps({"name": "wsp.chat.completions", "trace_id": f"tr-{i}", "gen_ai.response.finish_reasons": ["length"]}))
+        lines.append(json.dumps({"name": "wsp.admin.swap", "trace_id": "sw-1"}))
+        jsonl_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        results = watcher.poll_jsonl(jsonl_path)
+        assert len(results) == 10  # swap event ignored
+        decisions = [d for _, _, d in results if d is not None]
+        assert len(decisions) >= 1
+        assert decisions[0].decision == "accepted"
+        # Proposer asked for weight=1.9, clamped to 0.8 + 0.25 = 1.05.
+        assert decisions[0].canary["details"]["proposed_weight"] == pytest.approx(1.05)
+        assert len(swaps) >= 1
+        assert len(llm.requests) >= 1

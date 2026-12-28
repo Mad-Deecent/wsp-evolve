@@ -223,6 +223,9 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, _handle_stop)
     signal.signal(signal.SIGTERM, _handle_stop)
 
+    otel_endpoint = (args.otel_endpoint or "").strip() or None
+    events_jsonl = (args.events_jsonl or "").strip() or None
+
     with CartridgeProxyServer(
         cfg,
         resolver,
@@ -232,6 +235,8 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
         admin_port=args.admin_port,
         admin_token=admin_token,
         allow_remote_admin=args.allow_remote_admin,
+        events_jsonl=events_jsonl,
+        otel_endpoint=otel_endpoint,
     ) as srv:
         print(f"wsp proxy listening on {srv.url} (admin: {srv.admin_url})", flush=True)
         stop_event.wait()
@@ -350,6 +355,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_px.add_argument("--allow-remote-admin", action="store_true", help="Allow non-loopback --admin-host inside isolated networks (requires --admin-token).")
     p_px.add_argument("--allow-local-root", action="append", default=[], help="Optional directory confining local cartridge/recipe paths (repeatable).")
     p_px.add_argument("--max-cartridge-mb", type=int, default=512, help="Per-file cartridge size cap in MiB.")
+    p_px.add_argument("--events-jsonl", default="", help="Optional path to mirror flat JSONL telemetry events.")
+    p_px.add_argument(
+        "--otel-endpoint",
+        default="",
+        help="Optional OTLP/HTTP endpoint overriding OTEL_EXPORTER_OTLP_ENDPOINT (base URL or /v1/traces).",
+    )
     p_px.add_argument("--device", default="cpu")
     p_px.set_defaults(func=_cmd_proxy)
     return ap
