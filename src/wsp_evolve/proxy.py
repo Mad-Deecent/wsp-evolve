@@ -1628,7 +1628,7 @@ class CartridgeProxyServer:
     ) -> ResolvedCartridge:
         """Resolve `spec`, routing `hf://` to passthrough backends without local download when enabled."""
         if self._remote_backend_indices:
-            if spec.uri and _is_hf_uri(spec.uri):
+            if spec.uri and _is_hf_uri(spec.uri.lstrip()):
                 return _resolve_remote_hf_route(spec)
             if not self._local_backend_indices:
                 raise CartridgeSecurityError(
@@ -1680,36 +1680,61 @@ class CartridgeProxyServer:
                     }
 
             incumbent_lora = old_res.lora_name if old_res is not None else None
-            # Pre-load v2 on target backend while pinning incumbent and v2 so a failed
+            # Pre-load v2 on an eligible backend while pinning incumbent and v2 so a failed
             # or capacity-constrained swap never evicts the currently serving adapter.
-            eligible = self._eligible_backends(new_res)
-            target_idx = (
-                self.pool.pick_backend(
-                    new_res.lora_name,
-                    new_res.adapter_ref,
-                    is_remote_hf=True,
-                    allowed_indices=eligible,
+            eligible = list(self._eligible_backends(new_res))
+            tried_indices: list[int] = []
+            target_idx = -1
+            pinned_incumbent = False
+            acquired_new = False
+            last_busy: PoolBusyError | None = None
+            while len(tried_indices) < len(eligible):
+                remaining = [i for i in eligible if i not in tried_indices]
+                cand_idx = (
+                    self.pool.pick_backend(
+                        new_res.lora_name,
+                        new_res.adapter_ref,
+                        is_remote_hf=True,
+                        allowed_indices=remaining,
+                    )
+                    if new_res.is_remote_hf
+                    else self.pool.pick_backend(
+                        new_res.lora_name,
+                        new_res.local_path,
+                        allowed_indices=remaining,
+                    )
                 )
-                if new_res.is_remote_hf
-                else self.pool.pick_backend(
-                    new_res.lora_name,
-                    new_res.local_path,
-                    allowed_indices=eligible,
+                tried_indices.append(cand_idx)
+                cand_pinned = (
+                    self.pool.acquire_if_loaded(cand_idx, incumbent_lora)
+                    if incumbent_lora is not None
+                    else False
                 )
-            )
-            pinned_incumbent = (
-                self.pool.acquire_if_loaded(target_idx, incumbent_lora)
-                if incumbent_lora is not None
-                else False
-            )
+                try:
+                    if new_res.is_remote_hf:
+                        self.pool.acquire(
+                            cand_idx, new_res.lora_name, new_res.adapter_ref, is_remote_hf=True
+                        )
+                    else:
+                        self.pool.acquire(cand_idx, new_res.lora_name, new_res.local_path)
+                    target_idx = cand_idx
+                    pinned_incumbent = cand_pinned
+                    acquired_new = True
+                    break
+                except PoolBusyError as exc:
+                    if cand_pinned and incumbent_lora is not None:
+                        self.pool.release(cand_idx, incumbent_lora)
+                    last_busy = exc
+                except Exception:
+                    if cand_pinned and incumbent_lora is not None:
+                        self.pool.release(cand_idx, incumbent_lora)
+                    raise
+            if not acquired_new:
+                assert last_busy is not None
+                raise last_busy
+
             drain_indices: list[int] = []
             try:
-                if new_res.is_remote_hf:
-                    self.pool.acquire(
-                        target_idx, new_res.lora_name, new_res.adapter_ref, is_remote_hf=True
-                    )
-                else:
-                    self.pool.acquire(target_idx, new_res.lora_name, new_res.local_path)
                 try:
                     with self._routes_lock:
                         # Serialize URI restart pointer commit with route installation so a
