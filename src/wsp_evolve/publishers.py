@@ -196,6 +196,55 @@ def _read_cartridge_info(cartridge_path: Path | str) -> dict[str, Any]:
     return meta
 
 
+_HF_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
+def _md_cell(value: object) -> str:
+    return re.sub(r"[\r\n]+", " ", str(value)).replace("|", r"\|")
+
+
+def _hf_model_link(model_id: str) -> str:
+    if model_id and _HF_REPO_RE.fullmatch(model_id) and ".." not in model_id.split("/"):
+        return f"[`{_md_cell(model_id)}`](https://huggingface.co/{model_id})"
+    return f"`{_md_cell(model_id)}`"
+
+
+def _format_layer_profile(profile: object) -> str:
+    if isinstance(profile, str):
+        return _md_cell(profile)
+    if isinstance(profile, dict):
+        if "kind" in profile:
+            from wsp_evolve.schema import LayerProfileSpec
+
+            try:
+                return _format_layer_profile(LayerProfileSpec.model_validate(profile))
+            except Exception:  # noqa: BLE001 - fall back to compact summary
+                pass
+        return f"per-layer dict (`{len(profile)}` entries)"
+    kind = getattr(profile, "kind", None)
+    if kind == "ramp":
+        start = getattr(profile, "start", None)
+        end = getattr(profile, "end", None)
+        lo = getattr(profile, "lo", None)
+        hi = getattr(profile, "hi", None)
+        if start is not None and end is not None:
+            span = ""
+            if lo is not None and hi is not None:
+                span = f" (layers `{lo}–{hi}`)"
+            elif lo is not None:
+                span = f" (layers `{lo}–end`)"
+            return f"ramp `{start} → {end}`{span}"
+    if kind == "three_zone":
+        early = getattr(profile, "early", None)
+        middle = getattr(profile, "middle", None)
+        late = getattr(profile, "late", None)
+        return f"three_zone (`{early}` / `{middle}` / `{late}`)"
+    if kind == "explicit":
+        weights = getattr(profile, "weights", None) or {}
+        return f"explicit (`{len(weights)}` layers)"
+    return _md_cell(kind or profile)
+
+
 def render_model_card(
     cartridge_path: Path | str,
     *,
@@ -231,8 +280,12 @@ def render_model_card(
     )
     size_label = f"{primary_bytes / (1024 * 1024):.2f} MB" if primary_bytes > 0 else "compact"
     alias = re.sub(r"[^a-zA-Z0-9._-]+", "-", Path(destination).name).strip("-") or "wsp-lora"
+    is_adapter = fmt in ("peft", "gguf")
 
-    tags = ["wsp-evolve", "weight-space-programming", "lora", fmt]
+    tags = ["wsp-evolve", "weight-space-programming"]
+    if is_adapter:
+        tags.append("lora")
+    tags.append(fmt)
     if recipe is not None:
         for t in recipe.tags:
             if t not in tags:
@@ -241,6 +294,7 @@ def render_model_card(
     fm: dict[str, Any] = {
         "license": "other",
         "license_name": "mitnc-1.0",
+        "license_link": "https://github.com/Mad-Deecent/wsp-evolve/blob/main/LICENSE",
         "tags": tags,
     }
     if base_model:
@@ -248,12 +302,7 @@ def render_model_card(
     if fmt == "peft":
         fm["library_name"] = "peft"
 
-    is_adapter = fmt in ("peft", "gguf")
-    base_link = (
-        f"[`{base_model}`](https://huggingface.co/{base_model})"
-        if base_model and "/" in base_model and not base_model.startswith("/")
-        else (f"`{base_model}`" if base_model else "the matching base model")
-    )
+    base_link = _hf_model_link(base_model) if base_model else "the matching base model"
 
     lines = [
         "---",
@@ -281,7 +330,12 @@ def render_model_card(
 
     # At a Glance highlights
     lines.extend(["", "## At a Glance", "", "| | Details |", "| --- | --- |"])
-    lines.append(f"| **Size / Format** | `{size_label}` (`{fmt}`" + (f", rank `r={rank}`" if rank is not None else "") + (f", `{dtype}`" if dtype else "") + ") |")
+    lines.append(
+        f"| **Size / Format** | `{_md_cell(size_label)}` (`{_md_cell(fmt)}`"
+        + (f", rank `r={_md_cell(rank)}`" if rank is not None else "")
+        + (f", `{_md_cell(dtype)}`" if dtype else "")
+        + ") |"
+    )
     if base_model:
         lines.append(f"| **Base model** | {base_link} |")
     if scorecard is not None:
@@ -294,14 +348,26 @@ def render_model_card(
             f"**{scorecard.vs_spectrum_matched_randctrl.delta:+.4f}** "
             f"(`p={scorecard.vs_spectrum_matched_randctrl.perm_p:.4g}`) |"
         )
-        lines.append(
-            f"| **Guardrails** | `{'PASS' if scorecard.guardrails_passed else 'PRESET (see scorecard)'}` (`errors={scorecard.n_errors}`) |"
-        )
+        if recipe is not None:
+            gate_fails = scorecard.verify_scorecard_gates(recipe)
+            glance_status = "PASS" if not gate_fails else "PRESET (see scorecard)"
+            lines.append(
+                f"| **Catalog gate** | `{glance_status}` (`guardrails={scorecard.guardrails_passed}`, `errors={scorecard.n_errors}`) |"
+            )
+        else:
+            lines.append(
+                f"| **Guardrails** | `{'PASS' if scorecard.guardrails_passed else 'PRESET (see scorecard)'}` (`errors={scorecard.n_errors}`) |"
+            )
 
     # Copy-paste Quick Start
     lines.extend(["", "## Quick Start", ""])
     if fmt == "peft":
         serve_base = base_model or "<base-model-id>"
+        adapter_ref = (
+            destination
+            if _HF_REPO_RE.fullmatch(destination) and ".." not in destination.split("/")
+            else "<local-path-or-hf-repo>"
+        )
         lines.extend(
             [
                 "### Python (`transformers` + `peft`)",
@@ -312,10 +378,10 @@ def render_model_card(
                 "from transformers import AutoModelForCausalLM, AutoTokenizer",
                 "",
                 f'base_id = "{serve_base}"',
-                f'adapter_id = "{destination}"',
+                f'adapter_id = "{adapter_ref}"',
                 "",
                 "tokenizer = AutoTokenizer.from_pretrained(base_id)",
-                'base = AutoModelForCausalLM.from_pretrained(base_id, torch_dtype=torch.bfloat16, device_map="auto")',
+                'base = AutoModelForCausalLM.from_pretrained(base_id, dtype=torch.bfloat16, device_map="auto")',
                 "model = PeftModel.from_pretrained(base, adapter_id)",
                 "```",
                 "",
@@ -384,7 +450,7 @@ def render_model_card(
         if scorecard.metrics:
             lines.extend(["", "| Metric | Value |", "| --- | ---: |"])
             for k, v in scorecard.metrics.items():
-                lines.append(f"| `{k}` | `{v}` |")
+                lines.append(f"| `{_md_cell(k)}` | `{_md_cell(v)}` |")
         if scorecard.notes:
             lines.extend(["", scorecard.notes])
 
@@ -402,32 +468,29 @@ def render_model_card(
             ]
         )
         for d in recipe.donors:
-            dlink = (
-                f"[`{d.model_id}`](https://huggingface.co/{d.model_id})"
-                if "/" in d.model_id and not d.model_id.startswith("/")
-                else f"`{d.model_id}`"
-            )
-            if isinstance(d.layer_profile, str):
-                prof = d.layer_profile
-            else:
-                prof = d.layer_profile.kind
-                if prof == "ramp" and d.layer_profile.start is not None and d.layer_profile.end is not None:
-                    prof = f"ramp `{d.layer_profile.start} → {d.layer_profile.end}`"
-                    if d.layer_profile.lo is not None and d.layer_profile.hi is not None:
-                        prof += f" (layers `{d.layer_profile.lo}–{d.layer_profile.hi}`)"
-            lines.append(f"| {dlink} | `{d.weight}` | {prof} |")
+            dlink = _hf_model_link(d.model_id)
+            prof = _format_layer_profile(d.layer_profile)
+            lines.append(f"| {dlink} | `{_md_cell(d.weight)}` | {prof} |")
 
     # Honest expectations
-    lines.extend(
-        [
-            "",
-            "## What This Will (and Won't) Do",
-            "",
-            "- **Will** transfer and blend compact RL post-training behaviors directly onto the matching base checkpoint without fine-tuning.",
-            "- **Will not** turn a small model into a frontier `70B+` or cloud reasoning model, or invent capabilities absent from its donor checkpoints.",
-            "- **Will not** work on a different base architecture or tokenizer — pair strictly with the base model listed above.",
-            "- **License:** Distributed under **MITNC-1.0** (source-available license with specific exclusions — see [LICENSE](https://github.com/Mad-Deecent/wsp-evolve/blob/main/LICENSE)).",
-        ]
+    lines.extend(["", "## What This Will (and Won't) Do", ""])
+    if is_adapter:
+        lines.extend(
+            [
+                "- **Will** transfer and blend compact RL post-training behaviors directly onto the matching base checkpoint without fine-tuning.",
+                "- **Will not** turn a small model into a frontier `70B+` or cloud reasoning model, or invent capabilities absent from its donor checkpoints.",
+                "- **Will not** work on a different base architecture or tokenizer — pair strictly with the base model listed above.",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "- **Will** run standalone with no separate base model required, carrying blended RL post-training behaviors from the recipe.",
+                "- **Will not** turn a small model into a frontier `70B+` or cloud reasoning model, or invent capabilities absent from its donor checkpoints.",
+            ]
+        )
+    lines.append(
+        "- **License:** Distributed under **MITNC-1.0** (source-available license with specific exclusions — see [LICENSE](https://github.com/Mad-Deecent/wsp-evolve/blob/main/LICENSE))."
     )
 
     # Technical provenance at the bottom (progressive disclosure)
@@ -438,24 +501,25 @@ def render_model_card(
             "",
             "| Field | Value |",
             "| --- | --- |",
-            f"| Recipe slug | `{name}` |",
-            f"| Destination | `{destination}` |",
-            f"| Format | `{fmt}` |",
+            f"| Recipe slug | `{_md_cell(name)}` |",
+            f"| Destination | `{_md_cell(destination)}` |",
+            f"| Format | `{_md_cell(fmt)}` |",
         ]
     )
     if base_model:
-        lines.append(f"| Base model | `{base_model}` |")
+        lines.append(f"| Base model | `{_md_cell(base_model)}` |")
     if rank is not None:
-        lines.append(f"| Rank (`r`) | `{rank}` |")
+        lines.append(f"| Rank (`r`) | `{_md_cell(rank)}` |")
     if dtype:
-        lines.append(f"| LoRA dtype | `{dtype}` |")
+        dtype_label = "LoRA dtype" if is_adapter else "Dtype"
+        lines.append(f"| {dtype_label} | `{_md_cell(dtype)}` |")
     if target_mods:
-        lines.append(f"| Target modules | `{', '.join(str(m) for m in target_mods)}` |")
+        lines.append(f"| Target modules | `{_md_cell(', '.join(str(m) for m in target_mods))}` |")
     if base_sha:
-        lines.append(f"| Base `config.json` SHA-256 | `{base_sha[:12]}` |")
+        lines.append(f"| Base `config.json` SHA-256 | `{_md_cell(base_sha[:12])}` |")
     if recipe is not None:
         lines.append(f"| Recipe SHA-256 | `{recipe.canonical_sha256()[:12]}` |")
-        lines.append(f"| Rebuild command | `wsp build {recipe.slug} --bases-dir ./bases --out ./out` |")
+        lines.append(f"| Rebuild command | `wsp build {_md_cell(recipe.slug)} --bases-dir ./bases --out ./out` |")
 
     lines.append("")
     return "\n".join(lines)
