@@ -55,10 +55,10 @@ _GGUF_MODULE_MAP: dict[str, str] = {
     "down_proj": "ffn_down",
 }
 
-_KNOWN_GGUF_ARCHS: frozenset[str] = frozenset({"qwen2", "llama", "gemma2", "phi3"})
+_KNOWN_GGUF_ARCHS: frozenset[str] = frozenset({"qwen2", "qwen3", "llama", "gemma2", "phi3"})
 _CONFIG_MODEL_TYPE_TO_GGUF_ARCH: dict[str, str] = {
     "qwen2": "qwen2",
-    "qwen3": "qwen2",
+    "qwen3": "qwen3",
     "llama": "llama",
     "gemma2": "gemma2",
     "phi3": "phi3",
@@ -407,16 +407,19 @@ class GGUFLoRAExporter:
 
         if arch_name and arch_name.strip():
             gguf_arch = arch_name.strip().lower()
-        elif delta.arch.family in _KNOWN_GGUF_ARCHS:
-            gguf_arch = delta.arch.family
         elif base_cfg:
             mt = str(base_cfg.get("model_type") or "").lower()
             gguf_arch = _CONFIG_MODEL_TYPE_TO_GGUF_ARCH.get(mt, "")
             if not gguf_arch:
-                raise ValueError(
-                    f"Unrecognized model_type {mt!r} in {base_dir}/config.json; "
-                    "pass an explicit arch_name= (e.g. 'qwen2' or 'llama')."
-                )
+                if delta.arch.family in _KNOWN_GGUF_ARCHS:
+                    gguf_arch = delta.arch.family
+                else:
+                    raise ValueError(
+                        f"Unrecognized model_type {mt!r} in {base_dir}/config.json; "
+                        "pass an explicit arch_name= (e.g. 'qwen2' or 'llama')."
+                    )
+        elif delta.arch.family in _KNOWN_GGUF_ARCHS:
+            gguf_arch = delta.arch.family
         else:
             raise ValueError(
                 "GGUFLoRAExporter requires an explicit llama.cpp architecture name "
