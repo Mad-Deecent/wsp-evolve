@@ -17,6 +17,11 @@ from wsp_evolve.core import (
 )
 from wsp_evolve.evoswarm_bridge import scaffold_evoswarm_project
 from wsp_evolve.exporters import get_exporter
+from wsp_evolve.proxy import (
+    CartridgeProxyServer,
+    CartridgeResolver,
+    load_proxy_config,
+)
 from wsp_evolve.publishers import publish_cartridge
 from wsp_evolve.schema import load_scorecard
 
@@ -192,6 +197,47 @@ def _cmd_push(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_proxy(args: argparse.Namespace) -> int:
+    import signal
+    import threading
+
+    cfg = load_proxy_config(args.config)
+    if args.max_cartridge_mb <= 0:
+        raise ValueError(f"--max-cartridge-mb must be > 0, got {args.max_cartridge_mb}.")
+    max_bytes = int(args.max_cartridge_mb * 1024 * 1024)
+    admin_token = (args.admin_token or os.environ.get("WSP_PROXY_ADMIN_TOKEN", "")).strip()
+    allowed_roots = tuple(Path(p).resolve() for p in (args.allow_local_root or []))
+    resolver = CartridgeResolver(
+        args.cache_dir,
+        bases_dir=args.bases_dir or None,
+        catalog=_resolve_catalog(args),
+        max_cartridge_bytes=max_bytes,
+        device=args.device,
+        allowed_local_roots=allowed_roots,
+    )
+    stop_event = threading.Event()
+
+    def _handle_stop(_signum: int, _frame: object) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _handle_stop)
+    signal.signal(signal.SIGTERM, _handle_stop)
+
+    with CartridgeProxyServer(
+        cfg,
+        resolver,
+        host=args.host,
+        port=args.port,
+        admin_host=args.admin_host,
+        admin_port=args.admin_port,
+        admin_token=admin_token,
+        allow_remote_admin=args.allow_remote_admin,
+    ) as srv:
+        print(f"wsp proxy listening on {srv.url} (admin: {srv.admin_url})", flush=True)
+        stop_event.wait()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="wsp", description="Zero-training Weight-Space Programming CLI.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -287,6 +333,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_push.add_argument("--dry-run", action="store_true", help="Validate and list files without uploading.")
     p_push.add_argument("--json", action="store_true", help="Emit JSON result.")
     p_push.set_defaults(func=_cmd_push)
+
+    p_px = sub.add_parser(
+        "proxy",
+        help="Run a decoupled lazy-loading LoRA cartridge routing proxy in front of vLLM.",
+    )
+    p_px.add_argument("--config", required=True, help="Path to routes.yaml configuration.")
+    p_px.add_argument("--cache-dir", default="./work/lora-cache", help="Shared cache dir visible to vLLM replicas.")
+    p_px.add_argument("--bases-dir", default="", help="Optional cached donor SVD bases dir for on-demand recipe builds.")
+    p_px.add_argument("--catalog", default="", help=_catalog_help)
+    p_px.add_argument("--host", default="127.0.0.1")
+    p_px.add_argument("--port", type=int, default=8081)
+    p_px.add_argument("--admin-host", default="127.0.0.1", help="Loopback-only admin bind host (/admin/slots, /admin/swap).")
+    p_px.add_argument("--admin-port", type=int, default=8082)
+    p_px.add_argument("--admin-token", default="", help="Bearer token for admin endpoints (env: WSP_PROXY_ADMIN_TOKEN; required with --allow-remote-admin).")
+    p_px.add_argument("--allow-remote-admin", action="store_true", help="Allow non-loopback --admin-host inside isolated networks (requires --admin-token).")
+    p_px.add_argument("--allow-local-root", action="append", default=[], help="Optional directory confining local cartridge/recipe paths (repeatable).")
+    p_px.add_argument("--max-cartridge-mb", type=int, default=512, help="Per-file cartridge size cap in MiB.")
+    p_px.add_argument("--device", default="cpu")
+    p_px.set_defaults(func=_cmd_proxy)
     return ap
 
 

@@ -26,6 +26,13 @@ from wsp_evolve.exporters import (
     get_exporter,
     read_gguf_metadata,
 )
+from wsp_evolve.proxy import (
+    CartridgeProxyServer,
+    CartridgeResolver,
+    LoraSlotPool,
+    ProxyConfig,
+    load_proxy_config,
+)
 from wsp_evolve.publishers import (
     CartridgePublisher,
     GitHubReleasePublisher,
@@ -83,10 +90,15 @@ __all__ = [
     "resolve_recipe_ref",
     "validate_recipe_bundle",
     "CartridgeExporter",
+    "CartridgeProxyServer",
+    "CartridgeResolver",
     "GGUFLoRAExporter",
+    "LoraSlotPool",
     "MergedCheckpointExporter",
     "PeftLoRAExporter",
+    "ProxyConfig",
     "get_exporter",
+    "load_proxy_config",
     "read_gguf_metadata",
     "CartridgePublisher",
     "GitHubReleasePublisher",
