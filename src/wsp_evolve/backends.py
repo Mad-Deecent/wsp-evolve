@@ -3,9 +3,29 @@ from __future__ import annotations
 
 import json
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Protocol
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization on cross-host redirects and forbid HTTPS->HTTP downgrades."""
+
+    def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> urllib.request.Request | None:
+        old_parsed = urllib.parse.urlsplit(req.full_url)
+        new_parsed = urllib.parse.urlsplit(newurl)
+        if old_parsed.scheme == "https" and new_parsed.scheme != "https":
+            raise urllib.error.HTTPError(newurl, code, "Refusing HTTPS->HTTP redirect", headers, fp)
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and (old_parsed.netloc.lower() != new_parsed.netloc.lower()):
+            new_req.remove_header("Authorization")
+            new_req.headers.pop("Authorization", None)
+            new_req.unredirected_hdrs.pop("Authorization", None)
+        return new_req
+
+
+_SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
 
 
 class EvalBackend(Protocol):
@@ -31,27 +51,61 @@ class VLLMHotSwapBackend:
         base_url: str = "http://localhost:8000/v1",
         base_model: str = "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B",
         timeout: float = 180.0,
+        api_key: str = "",
     ):
+        parsed = urllib.parse.urlsplit(base_url.strip())
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"Invalid backend URL {base_url!r}; expected http(s)://host[:port]/v1.")
         self.base_url = base_url.rstrip("/")
         self.base_model = base_model
         self.timeout = timeout
+        self.api_key = api_key
+
+    def _headers(self, *, content_type: str | None = None) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if content_type:
+            headers["Content-Type"] = content_type
+        if self.api_key and self.api_key != "EMPTY":
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    def _get(self, path: str) -> tuple[int, str]:
+        url = f"{self.base_url}{path}"
+        req = urllib.request.Request(url, headers=self._headers(), method="GET")
+        with _SAFE_OPENER.open(req, timeout=self.timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
 
     def _post(self, path: str, payload: dict[str, Any]) -> tuple[int, str]:
         url = f"{self.base_url}{path}"
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=self._headers(content_type="application/json"),
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with _SAFE_OPENER.open(req, timeout=self.timeout) as resp:
             return resp.status, resp.read().decode("utf-8", errors="replace")
+
+    def list_models(self) -> list[str]:
+        _, raw = self._get("/models")
+        data = json.loads(raw)
+        items = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return []
+        return [
+            str(m["id"])
+            for m in items
+            if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"]
+        ]
 
     def load_cartridge(self, name: str, path: Path | str) -> None:
         self._post(
             "/load_lora_adapter",
             {"lora_name": name, "lora_path": str(Path(path).resolve()), "load_inplace": True},
         )
+
+    def unload_cartridge(self, name: str) -> None:
+        self._post("/unload_lora_adapter", {"lora_name": name})
 
     def generate(
         self,
