@@ -99,7 +99,14 @@ def resolve_model_dir(
         repo_id=str(model_id_or_path),
         revision=revision,
         cache_dir=str(cache_dir) if cache_dir else None,
-        allow_patterns=["*.safetensors", "*.json", "tokenizer*", "*.model", "*.txt"],
+        allow_patterns=[
+            "*.safetensors",
+            "*.json",
+            "tokenizer*",
+            "*.model",
+            "*.txt",
+            "chat_template.jinja",
+        ],
         ignore_patterns=["*.bin", "*.gguf", "*.pt", "*.pth", "*.msgpack"],
     )
     return Path(local).resolve()
@@ -209,6 +216,17 @@ def check_config_parity(base_dir: Path, donor_dir: Path) -> dict[str, Any]:
     }
 
 
+def _read_chat_template(model_dir: Path, tokenizer_cfg: Mapping[str, Any]) -> Any:
+    """Return standalone chat_template.jinja (transformers 4.52+ precedence) or tokenizer_config.json chat_template."""
+    jinja_path = model_dir / "chat_template.jinja"
+    if jinja_path.is_file():
+        return jinja_path.read_text(encoding="utf-8").strip() or None
+    ct = tokenizer_cfg.get("chat_template")
+    if isinstance(ct, str):
+        return ct.strip() or None
+    return ct
+
+
 def check_tokenizer_parity(base_dir: Path, donor_dir: Path) -> dict[str, Any]:
     bt, rt = base_dir / "tokenizer_config.json", donor_dir / "tokenizer_config.json"
     if not bt.exists() or not rt.exists():
@@ -219,8 +237,8 @@ def check_tokenizer_parity(base_dir: Path, donor_dir: Path) -> dict[str, Any]:
     for k in ("bos_token", "eos_token", "pad_token"):
         if bc.get(k) != rc.get(k):
             mismatches[k] = [bc.get(k), rc.get(k)]
-    bct = bc.get("chat_template")
-    rct = rc.get("chat_template")
+    bct = _read_chat_template(base_dir, bc)
+    rct = _read_chat_template(donor_dir, rc)
     ct_match = (bct == rct) if (bct is not None or rct is not None) else True
     return {"checked": True, "chat_template_match": ct_match, "mismatches": mismatches}
 
