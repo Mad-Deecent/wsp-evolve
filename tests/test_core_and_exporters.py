@@ -358,6 +358,69 @@ class TestCoreAndExporters(unittest.TestCase):
             )
             self.assertEqual(read_gguf_metadata(gen_ok)["kv"]["general.architecture"], "qwen2")
 
+    def test_gguf_exporter_qwen3_arch_from_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bw = _base_weights(11)
+            qwen3_base = _make_synthetic_ckpt(root / "qwen3_base", bw, model_type="qwen3")
+
+            dw = {k: v.clone() for k, v in bw.items()}
+            g = torch.Generator().manual_seed(44)
+            dw["model.layers.0.self_attn.q_proj.weight"] += (
+                torch.randn((32, 2), generator=g) @ torch.randn((2, 32), generator=g) * 0.01
+            )
+            qwen3_donor = _make_synthetic_ckpt(root / "qwen3_donor", dw, model_type="qwen3")
+
+            basis_dir = cache_donor_basis(qwen3_base, qwen3_donor, root / "qwen3_basis", rank=2, device="cpu")
+            recipe = RecipeSpec(
+                slug="unit/test-gguf-qwen3",
+                title="Test GGUF Qwen3",
+                description="Verify qwen3 model_type emits general.architecture=qwen3",
+                base_model=BaseModelSpec(model_id=str(qwen3_base), arch="qwen2", num_layers=2),
+                max_rank=2,
+                donors=[DonorSpec(name="d1", model_id=str(qwen3_donor), band_weights={"0:2": 1.0})],
+            )
+            delta = compile_delta(recipe, {"d1": basis_dir}, device="cpu")
+            # Even though QWEN2_SPEC groups qwen3 under family="qwen2", base_dir config.json wins.
+            self.assertEqual(delta.arch.family, "qwen2")
+            qwen3_out = get_exporter("gguf").export(
+                delta, root / "qwen3.gguf", lora_dtype="fp16", base_dir=qwen3_base
+            )
+            self.assertEqual(read_gguf_metadata(qwen3_out)["kv"]["general.architecture"], "qwen3")
+
+            # Also works for generic_decoder deltas when base_dir config.json has model_type="qwen3".
+            generic_delta = CompiledDelta(
+                name="generic-qwen3",
+                arch=GENERIC_DECODER_SPEC,
+                base_config_sha256="",
+                lora_dtype="fp16",
+                effective_rank=delta.effective_rank,
+                factors=delta.factors,
+                per_tensor_norms={},
+                metadata={},
+            )
+            gen_qwen3_out = get_exporter("gguf").export(
+                generic_delta, root / "gen_qwen3.gguf", lora_dtype="fp16", base_dir=qwen3_base
+            )
+            self.assertEqual(read_gguf_metadata(gen_qwen3_out)["kv"]["general.architecture"], "qwen3")
+
+            # Preserves qwen2 emission when base_dir config.json has model_type="qwen2".
+            qwen2_base = _make_synthetic_ckpt(root / "qwen2_base", bw, model_type="qwen2")
+            qwen2_generic = CompiledDelta(
+                name="generic-qwen2",
+                arch=GENERIC_DECODER_SPEC,
+                base_config_sha256="",
+                lora_dtype="fp16",
+                effective_rank=delta.effective_rank,
+                factors=delta.factors,
+                per_tensor_norms={},
+                metadata={},
+            )
+            qwen2_out = get_exporter("gguf").export(
+                qwen2_generic, root / "qwen2.gguf", lora_dtype="fp16", base_dir=qwen2_base
+            )
+            self.assertEqual(read_gguf_metadata(qwen2_out)["kv"]["general.architecture"], "qwen2")
+
 
 if __name__ == "__main__":
     unittest.main()
