@@ -945,9 +945,10 @@ def test_rollback_failure_suspends_and_negative_swap_ack(tmp_path: Path) -> None
         assert dec.rollback_ok is True
         assert steward.suspended is False
 
-    # Cold-start rollback with unknown baseline identity fails closed and suspends.
+    # Cold-start promotion with unknown baseline identity rejects BEFORE swapping.
     unknown_dir = tmp_path / "unknown_empty_dir"
     unknown_dir.mkdir()
+    cold_swaps: list[Path] = []
     cold_steward = LiveRecipeSteward(
         base_recipe=base,
         proxy_admin_url="http://127.0.0.1:8082",
@@ -955,18 +956,42 @@ def test_rollback_failure_suspends_and_negative_swap_ack(tmp_path: Path) -> None
         report_dir=tmp_path / "reports_cold",
         current_cartridge_path=unknown_dir,
         compile_fn=_compile_stub,
-        swap_fn=lambda rt, p: (
-            {"swapped": False, "reason": "unchanged", "route": rt, "lora_name": "arbitrary-lora"}
-            if p == unknown_dir
-            else {"swapped": True, "route": rt, "new_lora": _expected_lora(rt, p)}
-        ),
+        swap_fn=lambda rt, p: (cold_swaps.append(p), {"swapped": True, "route": rt, "new_lora": _expected_lora(rt, p)})[1],
         smoke_fn=lambda _rt: False,
         canary_fn=lambda _b, _c, _p: CanaryResult(baseline_score=0.5, candidate_score=0.8, guardrails_passed=True),
     )
     d_cold = cold_steward.step({"metrics": ["truncation_rate"]})
-    assert d_cold.decision == "rollback_failed"
-    assert d_cold.rollback_ok is False
-    assert cold_steward.suspended is True
+    assert d_cold.decision == "rejected"
+    assert d_cold.reason == "missing_baseline_identity"
+    assert cold_swaps == []
+
+    # Candidate with unverifiable identity rejects BEFORE swapping; validator rejects None expected_lora_name.
+    def _compile_empty(_recipe: RecipeSpec, out_dir: Path) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        return out_dir
+
+    unverif_swaps: list[Path] = []
+    unverif_steward = LiveRecipeSteward(
+        base_recipe=base,
+        proxy_admin_url="http://127.0.0.1:8082",
+        route_name="coder",
+        report_dir=tmp_path / "reports_unverif",
+        current_cartridge_path=v1_dir,
+        compile_fn=_compile_empty,
+        swap_fn=lambda rt, p: (unverif_swaps.append(p), {"swapped": True, "route": rt, "new_lora": "unrelated"})[1],
+        canary_fn=lambda _b, _c, _p: CanaryResult(baseline_score=0.5, candidate_score=0.8, guardrails_passed=True),
+    )
+    d_unverif = unverif_steward.step({"metrics": ["score_delta"]})
+    assert d_unverif.decision == "rejected"
+    assert d_unverif.reason == "unverifiable_candidate_identity"
+    assert unverif_swaps == []
+    with pytest.raises(RuntimeError, match="expected lora_name"):
+        LiveRecipeSteward._validate_swap_response(
+            {"swapped": True, "route": "coder", "new_lora": "unrelated"},
+            expected_route="coder",
+            expected_lora_name=None,
+            require_lora_name=True,
+        )
 
     # Reconciling to a different path without explicit lora_name updates identity (never stays stale).
     v1_alt = _make_dummy_cartridge(tmp_path / "v1_alt", marker="alt")

@@ -920,6 +920,8 @@ class LiveRecipeSteward:
         if not isinstance(swapped, bool):
             raise RuntimeError(f"Swap must return boolean 'swapped', got {type(swapped).__name__}")
         if swapped is True:
+            if require_lora_name and not expected_lora_name:
+                raise RuntimeError("Cannot validate swap acknowledgment without a known expected lora_name.")
             new_lora = res.get("new_lora")
             if require_lora_name and (not isinstance(new_lora, str) or not new_lora.strip()):
                 raise RuntimeError("Swap acknowledgment missing required 'new_lora' identity.")
@@ -1041,31 +1043,36 @@ class LiveRecipeSteward:
                     tags=["telemetry-alert"],
                 )
 
-            if prev_path is None or not prev_path.is_dir():
+            if prev_path is None or not prev_path.is_dir() or not self._current_lora_name:
+                missing_reason = (
+                    "missing_baseline_cartridge"
+                    if (prev_path is None or not prev_path.is_dir())
+                    else "missing_baseline_identity"
+                )
                 report_path = self._persist_report(
                     "rejected",
                     seq,
                     {
                         "decision": "rejected",
-                        "reason": "missing_baseline_cartridge",
+                        "reason": missing_reason,
                         "version": self.version,
                         "route": self.route_name,
                         "baseline_sha256": baseline_sha,
                         "candidate_sha256": "",
-                        "canary": {"accepted": False, "error": "missing_baseline_cartridge"},
+                        "canary": {"accepted": False, "error": missing_reason},
                         "trigger": trigger,
                         "timestamp": time.time(),
                     },
                 )
                 return StewardDecision(
                     decision="rejected",
-                    reason="missing_baseline_cartridge",
+                    reason=missing_reason,
                     version=self.version,
                     route_name=self.route_name,
                     report_path=report_path,
                     candidate_sha256="",
                     baseline_sha256=baseline_sha,
-                    canary={"accepted": False, "error": "missing_baseline_cartridge"},
+                    canary={"accepted": False, "error": missing_reason},
                     trigger=trigger,
                 )
 
@@ -1146,6 +1153,34 @@ class LiveRecipeSteward:
 
             swap_res: dict[str, Any] | None = None
             cand_expected_lora = _try_expected_lora_name(self.route_name, compiled_dir)
+            if not cand_expected_lora:
+                report_path = self._persist_report(
+                    "rejected",
+                    seq,
+                    {
+                        "decision": "rejected",
+                        "reason": "unverifiable_candidate_identity",
+                        "version": self.version,
+                        "route": self.route_name,
+                        "baseline_sha256": baseline_sha,
+                        "candidate_sha256": candidate_sha,
+                        "candidate_path": str(compiled_dir),
+                        "canary": canary_dict,
+                        "trigger": trigger,
+                        "timestamp": time.time(),
+                    },
+                )
+                return StewardDecision(
+                    decision="rejected",
+                    reason="unverifiable_candidate_identity",
+                    version=self.version,
+                    route_name=self.route_name,
+                    report_path=report_path,
+                    candidate_sha256=candidate_sha,
+                    baseline_sha256=baseline_sha,
+                    canary=canary_dict,
+                    trigger=trigger,
+                )
             try:
                 raw_swap_res = self._do_swap(self.route_name, compiled_dir)
                 swap_res = self._validate_swap_response(
