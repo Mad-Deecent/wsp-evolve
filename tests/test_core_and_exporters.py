@@ -17,6 +17,7 @@ from wsp_evolve.core import (
     CompiledDelta,
     cache_donor_basis,
     check_compatibility,
+    check_tokenizer_parity,
     compile_delta,
     fast_topk_svd,
     generate_spectrum_matched_randctrl,
@@ -485,6 +486,105 @@ class TestCoreAndExporters(unittest.TestCase):
                 allow_arch_override=True,
             )
             self.assertEqual(read_gguf_metadata(overridden)["kv"]["general.architecture"], "qwen2")
+
+    def test_tokenizer_parity_chat_template_jinja_local_match_and_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_dir = root / "base"
+            donor_dir = root / "donor"
+            base_dir.mkdir()
+            donor_dir.mkdir()
+            tok_cfg = json.dumps({"bos_token": "<s>", "eos_token": "</s>"})
+            (base_dir / "tokenizer_config.json").write_text(tok_cfg, encoding="utf-8")
+            (donor_dir / "tokenizer_config.json").write_text(tok_cfg, encoding="utf-8")
+
+            # (1) Matching chat_template.jinja files (whitespace-normalized)
+            (base_dir / "chat_template.jinja").write_text("{% for m in messages %}{{ m.content }}{% endfor %}\n", encoding="utf-8")
+            (donor_dir / "chat_template.jinja").write_text("{% for m in messages %}{{ m.content }}{% endfor %}", encoding="utf-8")
+            res = check_tokenizer_parity(base_dir, donor_dir)
+            self.assertTrue(res["checked"])
+            self.assertTrue(res["chat_template_match"])
+
+            # Cross-source match: inline tokenizer_config.json vs chat_template.jinja
+            (base_dir / "tokenizer_config.json").write_text(
+                json.dumps(
+                    {
+                        "bos_token": "<s>",
+                        "eos_token": "</s>",
+                        "chat_template": "  {% for m in messages %}{{ m.content }}{% endfor %}\n",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (base_dir / "chat_template.jinja").unlink()
+            self.assertTrue(check_tokenizer_parity(base_dir, donor_dir)["chat_template_match"])
+
+            # (2) Mismatching chat_template.jinja files
+            (base_dir / "tokenizer_config.json").write_text(tok_cfg, encoding="utf-8")
+            (base_dir / "chat_template.jinja").write_text("TEMPLATE_A\n", encoding="utf-8")
+            (donor_dir / "chat_template.jinja").write_text("TEMPLATE_B\n", encoding="utf-8")
+            res_mismatch = check_tokenizer_parity(base_dir, donor_dir)
+            self.assertTrue(res_mismatch["checked"])
+            self.assertFalse(res_mismatch["chat_template_match"])
+
+            # One-sided chat_template.jinja vs absent must mismatch
+            (donor_dir / "chat_template.jinja").unlink()
+            self.assertFalse(check_tokenizer_parity(base_dir, donor_dir)["chat_template_match"])
+
+            # Empty/whitespace chat_template.jinja treated as absent
+            (base_dir / "chat_template.jinja").write_text("   \n", encoding="utf-8")
+            self.assertTrue(check_tokenizer_parity(base_dir, donor_dir)["chat_template_match"])
+
+            # List-format chat_template preserved unchanged
+            list_tpl = [{"name": "default", "template": "{{ content }}"}]
+            (base_dir / "tokenizer_config.json").write_text(
+                json.dumps({"bos_token": "<s>", "eos_token": "</s>", "chat_template": list_tpl}),
+                encoding="utf-8",
+            )
+            (donor_dir / "tokenizer_config.json").write_text(
+                json.dumps({"bos_token": "<s>", "eos_token": "</s>", "chat_template": list_tpl}),
+                encoding="utf-8",
+            )
+            self.assertTrue(check_tokenizer_parity(base_dir, donor_dir)["chat_template_match"])
+
+    def test_tokenizer_parity_chat_template_jinja_hf_hub_mocked(self):
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bw = _base_weights(3)
+            base_dir = _make_synthetic_ckpt(root / "hf_base", bw)
+            donor_match = _make_synthetic_ckpt(root / "hf_donor_match", bw)
+            donor_diff = _make_synthetic_ckpt(root / "hf_donor_diff", bw)
+            (base_dir / "chat_template.jinja").write_text("TPL_SHARED\n", encoding="utf-8")
+            (donor_match / "chat_template.jinja").write_text("TPL_SHARED", encoding="utf-8")
+            (donor_diff / "chat_template.jinja").write_text("TPL_OTHER\n", encoding="utf-8")
+
+            repo_map = {
+                "org/base-model": str(base_dir),
+                "org/donor-match": str(donor_match),
+                "org/donor-diff": str(donor_diff),
+            }
+            calls: list[dict[str, object]] = []
+
+            def _fake_snapshot_download(repo_id, revision=None, cache_dir=None, allow_patterns=None, ignore_patterns=None):
+                calls.append({"repo_id": repo_id, "allow_patterns": list(allow_patterns or [])})
+                return repo_map[repo_id]
+
+            fake_hub = types.ModuleType("huggingface_hub")
+            fake_hub.snapshot_download = _fake_snapshot_download
+            with mock.patch.dict("sys.modules", {"huggingface_hub": fake_hub}):
+                report = check_compatibility(
+                    "org/base-model",
+                    ["org/donor-match", "org/donor-diff"],
+                    device="cpu",
+                )
+
+            self.assertEqual(len(calls), 3)
+            for call in calls:
+                self.assertIn("chat_template.jinja", call["allow_patterns"])
+            self.assertTrue(report.donors[0].tokenizer_check["chat_template_match"])
+            self.assertFalse(report.donors[1].tokenizer_check["chat_template_match"])
 
 
 if __name__ == "__main__":
