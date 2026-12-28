@@ -416,7 +416,13 @@ class CartridgeResolver:
         self.allow_remote_recipe_urls = bool(allow_remote_recipe_urls)
         self._locks = _RefCountedLockMap()
 
-    def resolve(self, spec: RouteSpec, *, force_refresh: bool = False) -> ResolvedCartridge:
+    def resolve(
+        self,
+        spec: RouteSpec,
+        *,
+        force_refresh: bool = False,
+        commit_pointer: bool = True,
+    ) -> ResolvedCartridge:
         source_key = f"{spec.path}|{spec.recipe}|{spec.uri}"
         with self._locks.acquire(source_key):
             if spec.path:
@@ -432,7 +438,15 @@ class CartridgeResolver:
             if spec.recipe:
                 return self._resolve_recipe(spec)
 
-            return self._resolve_uri(spec, force_refresh=force_refresh)
+            return self._resolve_uri(spec, force_refresh=force_refresh, commit_pointer=commit_pointer)
+
+    def commit_uri_pointer(self, spec: RouteSpec, resolved: ResolvedCartridge) -> None:
+        """Persist the atomic current-digest pointer for a URI route after preload succeeds."""
+        if not spec.uri:
+            return
+        cache_key = _uri_cache_key(spec.name, spec.uri)
+        with self._locks.acquire(f"ptr:{cache_key}"):
+            self._write_uri_pointer(cache_key, resolved.content_hash, resolved.local_path.name)
 
     def _match_donor_bases(self, recipe: Any) -> dict[str, Path]:
         if self.bases_dir is None or not self.bases_dir.exists():
@@ -482,6 +496,13 @@ class CartridgeResolver:
                 os.unlink(tmp_name)
             raise
 
+    def _is_valid_cached_dir(self, path: Path, expected_digest: str) -> bool:
+        try:
+            validate_cartridge_dir(path, max_cartridge_bytes=self.max_cartridge_bytes)
+            return _hash_cartridge_dir(path) == expected_digest
+        except (OSError, ValueError, CartridgeSecurityError):
+            return False
+
     def _stage_into_cache(
         self,
         slug: str,
@@ -496,9 +517,14 @@ class CartridgeResolver:
         dest = self.cache_dir / f"{prefix}-{digest[:12]}"
         with self._locks.acquire(f"dest:{dest}"):
             if dest.exists():
-                if not overwrite:
+                if not overwrite and self._is_valid_cached_dir(dest, digest):
                     shutil.rmtree(staged_dir, ignore_errors=True)
                     return dest
+                if not overwrite:
+                    logger.warning(
+                        "Existing cache directory %s failed integrity check; replacing with verified download.",
+                        dest,
+                    )
                 old_backup = Path(tempfile.mkdtemp(prefix="wsp-old-", dir=self.cache_dir))
                 shutil.rmtree(old_backup, ignore_errors=True)
                 os.replace(dest, old_backup)
@@ -513,7 +539,7 @@ class CartridgeResolver:
             try:
                 os.replace(staged_dir, dest)
             except OSError:
-                if dest.is_dir():
+                if dest.is_dir() and self._is_valid_cached_dir(dest, digest):
                     shutil.rmtree(staged_dir, ignore_errors=True)
                     return dest
                 raise
@@ -561,7 +587,13 @@ class CartridgeResolver:
             raise
         return ResolvedCartridge(spec.name, lora_name, final_dir, digest)
 
-    def _resolve_uri(self, spec: RouteSpec, *, force_refresh: bool = False) -> ResolvedCartridge:
+    def _resolve_uri(
+        self,
+        spec: RouteSpec,
+        *,
+        force_refresh: bool = False,
+        commit_pointer: bool = True,
+    ) -> ResolvedCartridge:
         if "://" not in spec.uri:
             raise ValueError(f"Unsupported cartridge URI {spec.uri!r}.")
         scheme, rest = spec.uri.split("://", 1)
@@ -612,7 +644,8 @@ class CartridgeResolver:
                     if cached.is_dir():
                         validate_cartridge_dir(cached, max_cartridge_bytes=self.max_cartridge_bytes)
                         digest = _hash_cartridge_dir(cached)
-                        self._write_uri_pointer(cache_key, digest, cached.name)
+                        if commit_pointer:
+                            self._write_uri_pointer(cache_key, digest, cached.name)
                         return ResolvedCartridge(
                             spec.name, f"{_safe_slug(spec.name)}-{digest[:8]}", cached, digest
                         )
@@ -631,7 +664,8 @@ class CartridgeResolver:
             digest = _hash_cartridge_dir(tmp)
             # Content-address directory by (bounded_slug, full_uri_hash, content_digest) so refreshes never overwrite in place.
             final_dir = self._stage_into_cache(spec.name, tmp, digest, cache_key=cache_key, overwrite=False)
-            self._write_uri_pointer(cache_key, digest, final_dir.name)
+            if commit_pointer:
+                self._write_uri_pointer(cache_key, digest, final_dir.name)
         except Exception:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
@@ -806,6 +840,42 @@ class LoraSlotPool:
             logger.warning("Failed to list models on backend %d: %s", backend_idx, exc)
             return None
         return [str(m) for m in models]
+
+    def release_and_reconcile_if_absent(self, backend_idx: int, adapter_name: str) -> bool:
+        """Confirm via `list_models()` whether `adapter_name` is absent; reconcile and release ref.
+
+        Returns True when the backend confirmed `adapter_name` is absent (e.g. after backend restart),
+        allowing the caller to reload and retry safely.
+        """
+        models = self._safe_list_models(backend_idx)
+        if models is None or adapter_name in models:
+            return False
+        reported = {mid for mid in models if mid != self.base_model}
+        with self._lock:
+            pool = self._slots[backend_idx]
+            entry = pool.get(adapter_name)
+            if entry is not None:
+                entry.inflight = max(0, entry.inflight - 1)
+                entry.last_used = time.monotonic()
+                if entry.inflight == 0 and not entry.loading and not entry.unloading:
+                    del pool[adapter_name]
+                else:
+                    entry.pending_unload = True
+            for name in list(pool.keys()):
+                if name in reported:
+                    continue
+                other = pool[name]
+                if other.loading or other.unloading:
+                    continue
+                if other.inflight == 0:
+                    del pool[name]
+                else:
+                    other.pending_unload = True
+            for mid in sorted(reported):
+                if mid in pool or len(pool) >= self.max_loras[backend_idx]:
+                    continue
+                pool[mid] = _SlotEntry(adapter_name=mid, local_path="", pending_unload=True)
+        return True
 
     def reconcile_backend(self, backend_idx: int) -> None:
         """Sync local slot state with a vLLM backend on startup or after a backend restart."""
@@ -1025,26 +1095,18 @@ class LoraSlotPool:
                     except Exception as exc:
                         ambiguous = _is_ambiguous_backend_error(exc)
                         models = self._safe_list_models(backend_idx)
-                        if models is not None and adapter_name in models and ambiguous:
-                            logger.warning(
-                                "Load of adapter %r on backend %d raised %s, but backend reports it loaded; reconciling.",
-                                adapter_name,
-                                backend_idx,
-                                type(exc).__name__,
-                            )
-                            with self._lock:
-                                cur = self._slots[backend_idx].get(adapter_name)
-                                if cur is not None:
-                                    cur.loading = False
-                                    cur.local_path = path_str
-                                    cur.last_used = time.monotonic()
-                                    self._slots[backend_idx].move_to_end(adapter_name)
-                                self._misses += 1
-                            return
                         with self._lock:
                             cur = self._slots[backend_idx].get(adapter_name)
                             if cur is not None and cur.loading:
                                 if (models is not None and adapter_name in models) or (models is None and ambiguous):
+                                    # list_models() only exposes IDs and cannot verify adapter identity;
+                                    # quarantine so it cannot be served unverified or orphaned, and reload on next acquire.
+                                    logger.warning(
+                                        "Load of adapter %r on backend %d raised %s; quarantining slot for clean reload.",
+                                        adapter_name,
+                                        backend_idx,
+                                        type(exc).__name__,
+                                    )
                                     cur.loading = False
                                     cur.inflight = max(0, cur.inflight - 1)
                                     cur.local_path = ""
@@ -1322,12 +1384,14 @@ class CartridgeProxyServer:
             return resolved
 
     def swap_route(self, route_name: str, spec: RouteSpec) -> dict[str, Any]:
-        """Serialize swaps: pre-load `v2`, atomically switch `route_name`, and drain `v1`."""
+        """Serialize swaps: pre-load `v2`, commit restart pointer, switch `route_name`, and drain `v1`."""
         with self._swap_lock:
-            new_res = self.resolver.resolve(spec, force_refresh=bool(spec.uri))
+            new_res = self.resolver.resolve(spec, force_refresh=bool(spec.uri), commit_pointer=False)
             with self._routes_lock:
                 old_res = self._resolved.get(route_name)
                 if old_res is not None and old_res.lora_name == new_res.lora_name:
+                    if spec.uri:
+                        self.resolver.commit_uri_pointer(spec, new_res)
                     self._route_specs[route_name] = spec
                     return {
                         "swapped": False,
@@ -1341,6 +1405,9 @@ class CartridgeProxyServer:
             self.pool.acquire(target_idx, new_res.lora_name, new_res.local_path)
             drain_indices: list[int] = []
             try:
+                # Only advance the URI restart pointer once preload has succeeded.
+                if spec.uri:
+                    self.resolver.commit_uri_pointer(spec, new_res)
                 with self._routes_lock:
                     old_res = self._resolved.get(route_name)
                     self._route_specs[route_name] = spec
@@ -1443,99 +1510,111 @@ class CartridgeProxyServer:
                     return
 
                 requested_model = str(parsed.get("model") or proxy.config.base_model)
-                resolved: ResolvedCartridge | None = None
-                acquired = False
-                if requested_model != proxy.config.base_model:
-                    try:
-                        backend_idx, resolved = proxy._acquire_current_route(requested_model)
-                    except CartridgeSecurityError as exc:
-                        self._write_json(400, {"error": {"message": str(exc), "type": "cartridge_rejected"}})
-                        return
-                    except PoolBusyError as exc:
-                        self._write_json(
-                            429,
-                            {"error": {"message": str(exc), "type": "slots_busy"}},
-                            headers={"Retry-After": "1"},
-                        )
-                        return
-                    except Exception as exc:  # noqa: BLE001
-                        logger.exception("Failed to load LoRA route %r", requested_model)
-                        self._write_json(
-                            502,
-                            {"error": {"message": f"LoRA load failed ({type(exc).__name__}).", "type": "lora_load_error"}},
-                        )
-                        return
-                    if resolved is None:
-                        self._write_json(
-                            404,
-                            {"error": {"message": f"Unknown model or route {requested_model!r}."}},
-                        )
-                        return
-                    acquired = True
-                    parsed["model"] = resolved.lora_name
-                else:
-                    backend_idx = proxy.pool.pick_backend(None)
-                    parsed["model"] = proxy.config.base_model
-
-                forward_body = json.dumps(parsed).encode("utf-8")
-                backend_cfg = proxy.config.backends[backend_idx]
-                self.connection.settimeout(backend_cfg.timeout_s)
-                fwd_headers = {
-                    "Content-Type": "application/json",
-                    "Content-Length": str(len(forward_body)),
-                    "Accept-Encoding": "identity",
-                    "Connection": "close",
-                }
-                if backend_cfg.api_key and backend_cfg.api_key != "EMPTY":
-                    fwd_headers["Authorization"] = f"Bearer {backend_cfg.api_key}"
-
-                conn: http.client.HTTPConnection | None = None
-                resp: http.client.HTTPResponse | None = None
-                headers_sent = False
-                try:
-                    conn, target_path = _open_backend_conn(backend_cfg.url, path, backend_cfg.timeout_s)
-                    conn.request("POST", target_path, body=forward_body, headers=fwd_headers)
-                    resp = conn.getresponse()
-                    content_type = resp.getheader("Content-Type", "application/json")
-                    if "text/event-stream" in content_type.lower():
-                        self.send_response(resp.status)
-                        self.send_header("Content-Type", content_type)
-                        self.send_header("Cache-Control", "no-cache")
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        headers_sent = True
-                        while True:
-                            chunk = resp.readline(DEFAULT_MAX_SSE_LINE_BYTES)
-                            if not chunk:
-                                break
-                            self.wfile.write(chunk)
-                            self.wfile.flush()
-                    else:
-                        data = resp.read(DEFAULT_MAX_REQUEST_BYTES + 1)
-                        if len(data) > DEFAULT_MAX_REQUEST_BYTES:
-                            self._write_json(502, {"error": {"message": "Upstream response exceeded size cap."}})
+                is_lora_route = requested_model != proxy.config.base_model
+                for attempt in range(2):
+                    resolved: ResolvedCartridge | None = None
+                    acquired = False
+                    if is_lora_route:
+                        try:
+                            backend_idx, resolved = proxy._acquire_current_route(requested_model)
+                        except CartridgeSecurityError as exc:
+                            self._write_json(400, {"error": {"message": str(exc), "type": "cartridge_rejected"}})
                             return
-                        self.send_response(resp.status)
-                        self.send_header("Content-Type", content_type)
-                        self.send_header("Content-Length", str(len(data)))
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        headers_sent = True
-                        self.wfile.write(data)
-                except Exception as exc:  # noqa: BLE001
-                    logger.exception("Upstream proxy error for route %r", requested_model)
-                    if not headers_sent:
-                        self._write_json(
-                            502,
-                            {"error": {"message": f"Upstream proxy error ({type(exc).__name__}).", "type": "proxy_error"}},
-                        )
-                finally:
-                    if resp is not None:
-                        resp.close()
-                    if conn is not None:
-                        conn.close()
-                    if acquired and resolved is not None:
-                        proxy.pool.release(backend_idx, resolved.lora_name)
+                        except PoolBusyError as exc:
+                            self._write_json(
+                                429,
+                                {"error": {"message": str(exc), "type": "slots_busy"}},
+                                headers={"Retry-After": "1"},
+                            )
+                            return
+                        except Exception as exc:  # noqa: BLE001
+                            logger.exception("Failed to load LoRA route %r", requested_model)
+                            self._write_json(
+                                502,
+                                {"error": {"message": f"LoRA load failed ({type(exc).__name__}).", "type": "lora_load_error"}},
+                            )
+                            return
+                        if resolved is None:
+                            self._write_json(
+                                404,
+                                {"error": {"message": f"Unknown model or route {requested_model!r}."}},
+                            )
+                            return
+                        acquired = True
+                        parsed["model"] = resolved.lora_name
+                    else:
+                        backend_idx = proxy.pool.pick_backend(None)
+                        parsed["model"] = proxy.config.base_model
+
+                    forward_body = json.dumps(parsed).encode("utf-8")
+                    backend_cfg = proxy.config.backends[backend_idx]
+                    self.connection.settimeout(backend_cfg.timeout_s)
+                    fwd_headers = {
+                        "Content-Type": "application/json",
+                        "Content-Length": str(len(forward_body)),
+                        "Accept-Encoding": "identity",
+                        "Connection": "close",
+                    }
+                    if backend_cfg.api_key and backend_cfg.api_key != "EMPTY":
+                        fwd_headers["Authorization"] = f"Bearer {backend_cfg.api_key}"
+
+                    conn: http.client.HTTPConnection | None = None
+                    resp: http.client.HTTPResponse | None = None
+                    headers_sent = False
+                    reconciled_retry = False
+                    try:
+                        conn, target_path = _open_backend_conn(backend_cfg.url, path, backend_cfg.timeout_s)
+                        conn.request("POST", target_path, body=forward_body, headers=fwd_headers)
+                        resp = conn.getresponse()
+                        content_type = resp.getheader("Content-Type", "application/json")
+                        if resp.status == 404 and acquired and resolved is not None and attempt == 0:
+                            # Backend may have restarted and lost its mounted LoRA adapters.
+                            # Confirm via list_models(), invalidate stale slot state, and retry once.
+                            if proxy.pool.release_and_reconcile_if_absent(backend_idx, resolved.lora_name):
+                                acquired = False
+                                reconciled_retry = True
+                        if not reconciled_retry:
+                            if "text/event-stream" in content_type.lower():
+                                self.send_response(resp.status)
+                                self.send_header("Content-Type", content_type)
+                                self.send_header("Cache-Control", "no-cache")
+                                self.send_header("Connection", "close")
+                                self.end_headers()
+                                headers_sent = True
+                                while True:
+                                    chunk = resp.readline(DEFAULT_MAX_SSE_LINE_BYTES)
+                                    if not chunk:
+                                        break
+                                    self.wfile.write(chunk)
+                                    self.wfile.flush()
+                            else:
+                                data = resp.read(DEFAULT_MAX_REQUEST_BYTES + 1)
+                                if len(data) > DEFAULT_MAX_REQUEST_BYTES:
+                                    self._write_json(502, {"error": {"message": "Upstream response exceeded size cap."}})
+                                    return
+                                self.send_response(resp.status)
+                                self.send_header("Content-Type", content_type)
+                                self.send_header("Content-Length", str(len(data)))
+                                self.send_header("Connection", "close")
+                                self.end_headers()
+                                headers_sent = True
+                                self.wfile.write(data)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.exception("Upstream proxy error for route %r", requested_model)
+                        if not headers_sent:
+                            self._write_json(
+                                502,
+                                {"error": {"message": f"Upstream proxy error ({type(exc).__name__}).", "type": "proxy_error"}},
+                            )
+                    finally:
+                        if resp is not None:
+                            resp.close()
+                        if conn is not None:
+                            conn.close()
+                        if acquired and resolved is not None:
+                            proxy.pool.release(backend_idx, resolved.lora_name)
+                    if not reconciled_retry:
+                        break
 
             def log_message(self, format: str, *args: object) -> None:
                 return None

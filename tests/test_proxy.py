@@ -803,8 +803,9 @@ def test_uri_cache_pointer_survives_restart_with_smaller_digest(tmp_path: Path) 
     assert r3.content_hash == low_digest
     assert r3.local_path == r2.local_path
 
-    # If the pointer target disappears, resolver must re-fetch rather than resurrect stale high_digest.
-    shutil.rmtree(r2.local_path)
+    # Mutating an existing cached file must trigger re-fetch AND overwrite the corrupt entry.
+    corrupt_cfg = r2.local_path / "adapter_config.json"
+    corrupt_cfg.write_text(json.dumps({"r": 4, "lora_alpha": 4, "marker": "CORRUPTED"}), encoding="utf-8")
     fetched: list[str] = []
 
     def _refetch(_repo_spec: str, dest: Path) -> None:
@@ -816,6 +817,16 @@ def test_uri_cache_pointer_survives_restart_with_smaller_digest(tmp_path: Path) 
     r4 = fresh.resolve(spec)
     assert fetched == ["yes"]
     assert r4.content_hash == low_digest
+    assert _hash_cartridge_dir(r4.local_path) == low_digest
+    assert "CORRUPTED" not in (r4.local_path / "adapter_config.json").read_text(encoding="utf-8")
+
+    # If the pointer target disappears, resolver must re-fetch rather than resurrect stale high_digest.
+    shutil.rmtree(r4.local_path)
+    fetched.clear()
+    r5 = fresh.resolve(spec)
+    assert fetched == ["yes"]
+    assert r5.content_hash == low_digest
+    assert _hash_cartridge_dir(r5.local_path) == low_digest
 
 
 def test_long_uri_and_name_round_trip_without_hash_truncation(tmp_path: Path) -> None:
@@ -916,25 +927,140 @@ def test_pool_local_path_mismatch_restart_and_ambiguous_load_reconcile(tmp_path:
     pool.release(0, "preexisting")
     assert bk.unloads == []  # did not try to unload absent adapter after restart
 
-    # (c) Timed-out load that actually committed on backend reconciles cleanly (no orphan/double-load).
+    # (c) Timed-out load AFTER commit quarantines (never orphans or blindly trusts unverified ID) and reloads cleanly.
     bk.timeout_after_commit_load.add("late-commit")
     loads_before = len(bk.loads)
+    with pytest.raises(TimeoutError):
+        pool.acquire(0, "late-commit", c1)
+    assert "late-commit" in bk.loaded
+    q_slots = [s for s in pool.snapshot()["backends"][0]["slots"] if s["adapter_name"] == "late-commit"]
+    assert len(q_slots) == 1
+    assert q_slots[0]["pending_unload"] is True
+    assert q_slots[0]["inflight"] == 0
+    # Next acquire unloads the unverified adapter and reloads c1 cleanly.
+    bk.unloads.clear()
     pool.acquire(0, "late-commit", c1)
     pool.release(0, "late-commit")
-    assert "late-commit" in bk.loaded
-    assert len(bk.loads) == loads_before + 1
-    # Next acquire must be a warm hit against the reconciled slot.
+    assert bk.unloads == ["late-commit"]
+    assert len(bk.loads) == loads_before + 2
     hits_before = pool.snapshot()["hits"]
     pool.acquire(0, "late-commit", c1)
     pool.release(0, "late-commit")
     assert pool.snapshot()["hits"] == hits_before + 1
-    assert len(bk.loads) == loads_before + 1
 
-    # (d) Timed-out unload where backend actually removed adapter clears local slot cleanly.
+    # (d) Timed-out load BEFORE commit with a pre-existing same-name adapter MUST NOT return success!
+    bk.loaded["collision"] = "/foreign/unverified"
+    bk.unloads.clear()
+
+    def _timeout_before_commit(name: str, path: Path | str) -> None:
+        raise TimeoutError("timed out before commit")
+
+    orig_load = bk.load_cartridge
+    bk.load_cartridge = _timeout_before_commit  # type: ignore[method-assign]
+    with pytest.raises(TimeoutError):
+        pool.acquire(0, "collision", c1)
+    # Foreign adapter must stay quarantined (never treated as verified warm hit).
+    col_slots = [s for s in pool.snapshot()["backends"][0]["slots"] if s["adapter_name"] == "collision"]
+    assert len(col_slots) == 1 and col_slots[0]["pending_unload"] is True
+    # Once load recovers, next acquire unloads foreign adapter and loads c1 cleanly.
+    bk.load_cartridge = orig_load  # type: ignore[method-assign]
+    pool.acquire(0, "collision", c1)
+    pool.release(0, "collision")
+    assert "collision" in bk.unloads
+    assert bk.loaded["collision"] == str(c1.resolve())
+
+    # (e) Timed-out unload where backend actually removed adapter clears local slot cleanly.
     bk.timeout_after_commit_unload.add("late-commit")
     unloaded = pool.mark_drain("late-commit")
     assert unloaded == [0]
     assert all(s["adapter_name"] != "late-commit" for s in pool.snapshot()["backends"][0]["slots"])
+
+
+def test_http_path_auto_recovers_after_backend_only_restart(tmp_path: Path) -> None:
+    cart = _make_dummy_cartridge(tmp_path / "restart_cart", marker="v1")
+    resolver = CartridgeResolver(tmp_path / "cache")
+    with _MockVLLM() as backend:
+        cfg = ProxyConfig(
+            base_model="mock-base-1.5b",
+            backends=(BackendConfig(url=backend.url, max_loras=2),),
+            routes={"role/a": RouteSpec(name="role/a", path=str(cart))},
+        )
+        with CartridgeProxyServer(cfg, resolver, port=0, admin_port=0) as proxy:
+            code1, body1, _ = _http_post_json(
+                f"{proxy.url}/chat/completions", {"model": "role/a", "messages": []}
+            )
+            assert code1 == 200
+            lora_name = body1["model"]
+            assert len(backend.load_calls) == 1
+
+            # Simulate backend-only restart WITHOUT calling reconcile_backend manually.
+            with backend.lock:
+                backend.loaded.clear()
+
+            # Next HTTP request hits 404 upstream, auto-reconciles, reloads, and succeeds with 200.
+            code2, body2, _ = _http_post_json(
+                f"{proxy.url}/chat/completions", {"model": "role/a", "messages": []}
+            )
+            assert code2 == 200
+            assert body2["model"] == lora_name
+            assert len(backend.load_calls) == 2
+
+
+def test_failed_swap_does_not_advance_uri_restart_pointer(tmp_path: Path) -> None:
+    import shutil
+
+    v1_dir = _make_dummy_cartridge(tmp_path / "swap_v1", marker="v1")
+    v2_dir = _make_dummy_cartridge(tmp_path / "swap_v2", marker="v2")
+    cache_dir = tmp_path / "cache"
+    spec = RouteSpec(name="role/uri", uri="hf://example-org/swap-pointer-test")
+
+    resolver = CartridgeResolver(cache_dir)
+    current_src = [v1_dir]
+
+    def _fake_fetch(_repo_spec: str, dest: Path) -> None:
+        for item in current_src[0].iterdir():
+            shutil.copy2(item, dest / item.name)
+
+    resolver._fetch_hf = _fake_fetch  # type: ignore[method-assign]
+
+    with _MockVLLM() as backend:
+        cfg = ProxyConfig(
+            base_model="mock-base-1.5b",
+            backends=(BackendConfig(url=backend.url, max_loras=2),),
+            routes={"role/uri": spec},
+        )
+        proxy = CartridgeProxyServer(cfg, resolver, port=0, admin_port=0)
+        # Initial resolution + warm load commits v1 pointer.
+        bidx, r1 = proxy._acquire_current_route("role/uri")
+        assert r1 is not None
+        v1_digest = r1.content_hash
+        proxy.pool.release(bidx, r1.lora_name)
+
+        # Fail preload on swap to v2; pointer must remain on v1!
+        current_src[0] = v2_dir
+        orig_acquire = proxy.pool.acquire
+
+        def _fail_preload(idx: int, name: str, path: Path | str) -> None:
+            raise RuntimeError("simulated preload failure")
+
+        proxy.pool.acquire = _fail_preload  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="simulated preload failure"):
+            proxy.swap_route("role/uri", spec)
+
+        fresh = CartridgeResolver(cache_dir)
+        fresh._fetch_hf = lambda _s, _d: (_ for _ in ()).throw(AssertionError("should read v1 pointer"))  # type: ignore[method-assign]
+        assert fresh.resolve(spec).content_hash == v1_digest
+
+        # Once preload succeeds, pointer advances to v2 and survives restart.
+        proxy.pool.acquire = orig_acquire  # type: ignore[method-assign]
+        sw = proxy.swap_route("role/uri", spec)
+        assert sw["swapped"] is True
+        v2_digest = proxy._resolved["role/uri"].content_hash
+        assert v2_digest != v1_digest
+
+        fresh2 = CartridgeResolver(cache_dir)
+        fresh2._fetch_hf = lambda _s, _d: (_ for _ in ()).throw(AssertionError("should read v2 pointer"))  # type: ignore[method-assign]
+        assert fresh2.resolve(spec).content_hash == v2_digest
 
 
 def test_a_to_b_to_a_swap_race_never_quarantines_active_adapter(tmp_path: Path) -> None:
