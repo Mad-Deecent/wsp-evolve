@@ -791,6 +791,7 @@ class LiveRecipeSteward:
         self.version = 1
         self.suspended = False
         self.suspension_reason = ""
+        self._current_lora_name: str | None = None
         self._step_seq = 0
         self._lock = threading.Lock()
 
@@ -799,6 +800,7 @@ class LiveRecipeSteward:
         *,
         cartridge_path: Path | str,
         recipe: RecipeSpec | None = None,
+        lora_name: str | None = None,
     ) -> None:
         """Clear promotion suspension after operator verifies the live cartridge state."""
         verified = Path(cartridge_path)
@@ -808,6 +810,8 @@ class LiveRecipeSteward:
             self.current_cartridge_path = verified
             if recipe is not None:
                 self.current_recipe = recipe
+            if lora_name is not None:
+                self._current_lora_name = lora_name.strip() or None
             self.suspended = False
             self.suspension_reason = ""
 
@@ -877,16 +881,37 @@ class LiveRecipeSteward:
             return json.loads(raw)
 
     @staticmethod
-    def _validate_swap_response(res: Any) -> dict[str, Any]:
+    def _validate_swap_response(
+        res: Any,
+        *,
+        expected_route: str,
+        allow_unchanged: bool = False,
+        expected_lora_name: str | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(res, dict):
             raise RuntimeError(f"Swap returned non-object response: {type(res).__name__}")
         if res.get("error"):
             raise RuntimeError(f"Swap returned error: {res.get('error')}")
-        if res.get("ok") is False:
-            raise RuntimeError("Swap returned ok=False")
-        if res.get("swapped") is False:
-            raise RuntimeError(f"Swap did not apply (reason={res.get('reason')!r})")
-        return res
+        if "ok" in res and res.get("ok") is not True:
+            raise RuntimeError(f"Swap returned non-true ok field: {res.get('ok')!r}")
+        ack_route = res.get("route")
+        if not isinstance(ack_route, str) or ack_route != expected_route:
+            raise RuntimeError(f"Swap route mismatch: expected {expected_route!r}, got {ack_route!r}")
+        swapped = res.get("swapped")
+        if not isinstance(swapped, bool):
+            raise RuntimeError(f"Swap must return boolean 'swapped', got {type(swapped).__name__}")
+        if swapped is True:
+            return res
+        if allow_unchanged and res.get("reason") == "unchanged":
+            lora_name = res.get("lora_name")
+            if not isinstance(lora_name, str) or not lora_name.strip():
+                raise RuntimeError("Unchanged rollback acknowledgment missing 'lora_name'.")
+            if expected_lora_name is not None and lora_name != expected_lora_name:
+                raise RuntimeError(
+                    f"Unchanged rollback lora_name mismatch: expected {expected_lora_name!r}, got {lora_name!r}"
+                )
+            return res
+        raise RuntimeError(f"Swap did not apply (reason={res.get('reason')!r})")
 
     @staticmethod
     def _normalize_canary(raw: CanaryResult | dict[str, Any]) -> CanaryResult:
@@ -924,7 +949,12 @@ class LiveRecipeSteward:
     def _attempt_rollback(self, prev_path: Path) -> bool:
         try:
             rb_res = self._do_swap(self.route_name, prev_path)
-            self._validate_swap_response(rb_res)
+            self._validate_swap_response(
+                rb_res,
+                expected_route=self.route_name,
+                allow_unchanged=True,
+                expected_lora_name=self._current_lora_name,
+            )
             return True
         except Exception as exc:  # noqa: BLE001
             logger.error("Rollback to %s failed for route %r: %s", prev_path, self.route_name, exc)
@@ -1087,7 +1117,11 @@ class LiveRecipeSteward:
             swap_res: dict[str, Any] | None = None
             try:
                 raw_swap_res = self._do_swap(self.route_name, compiled_dir)
-                swap_res = self._validate_swap_response(raw_swap_res)
+                swap_res = self._validate_swap_response(
+                    raw_swap_res,
+                    expected_route=self.route_name,
+                    allow_unchanged=False,
+                )
             except Exception as exc:  # noqa: BLE001
                 rollback_ok = self._attempt_rollback(prev_path)
                 decision = "rolled_back" if rollback_ok else "rollback_failed"
@@ -1174,6 +1208,9 @@ class LiveRecipeSteward:
 
             self.current_recipe = candidate_recipe
             self.current_cartridge_path = compiled_dir
+            new_lora = swap_res.get("new_lora") or swap_res.get("lora_name")
+            if isinstance(new_lora, str) and new_lora.strip():
+                self._current_lora_name = new_lora.strip()
             self.version += 1
             report_path = self._persist_report(
                 "accepted",
@@ -1222,11 +1259,13 @@ class TelemetryWatcher:
         self.gmm = gmm_detector or GMMOutlierDetector()
         self.board_client = board_client
         self.steward = steward
-        self.route_name = (
-            route_name.strip()
-            if route_name is not None and route_name.strip()
-            else (steward.route_name if steward is not None else None)
-        )
+        explicit_route = route_name.strip() if route_name is not None else ""
+        if explicit_route and steward is not None and explicit_route != steward.route_name:
+            raise ValueError(
+                f"TelemetryWatcher route_name {explicit_route!r} does not match "
+                f"steward.route_name {steward.route_name!r}."
+            )
+        self.route_name = explicit_route or (steward.route_name if steward is not None else None)
         self._offset = 0
 
     def ingest_event(self, event: dict[str, Any]) -> tuple[DriftEvent, GMMResult, StewardDecision | None] | None:
