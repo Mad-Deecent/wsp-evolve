@@ -146,16 +146,75 @@ class TestPublishers(unittest.TestCase):
             )
             self.assertIn("library_name: peft", peft_card)
             self.assertIn("base_model: org/base-model", peft_card)
+            self.assertIn("license_name: mitnc-1.0", peft_card)
+            self.assertIn("## At a Glance", peft_card)
+            self.assertIn("## Quick Start", peft_card)
+            self.assertIn("PeftModel.from_pretrained", peft_card)
             self.assertIn("vllm serve org/base-model --enable-lora", peft_card)
             self.assertIn("## Scorecard", peft_card)
             self.assertIn("Gate status: **PASS**", peft_card)
             self.assertIn("unit_holdout.jsonl", peft_card)
+            self.assertIn("## How It Was Built (Donor Recipe)", peft_card)
+            self.assertIn("org/donor-model", peft_card)
+            self.assertIn("## What This Will (and Won't) Do", peft_card)
+            self.assertIn("## Technical Provenance", peft_card)
 
             gguf_card = render_model_card(
                 gguf_file, destination="alice/repo@v0.1", recipe=recipe
             )
             self.assertIn("llama-server -m <base-model.gguf> --lora cart.gguf", gguf_card)
+            self.assertIn("Ollama `Modelfile`", gguf_card)
             self.assertIn("- gguf", gguf_card)
+
+            # Dict layer_profile (raw dict via model_construct + explicit profile), pipe escaping, gate consistency, and non-HF destination fallback.
+            dict_donor = DonorSpec.model_construct(
+                name="d1",
+                model_id="./local/donor",
+                weight=1.0,
+                band_weights={"0:16": 1.0},
+                layer_profile={"L0": 0.5, "L1": 1.0},
+                module_weights={"attn": 1.0, "mlp": 1.0},
+                overrides={},
+            )
+            dict_recipe = RecipeSpec(
+                slug="unit/dict-prof",
+                title="Dict Profile Test",
+                description="Tests dict layer profile and table escaping.",
+                base_model=BaseModelSpec(model_id="./local/base", arch="qwen2", num_layers=2),
+                max_rank=2,
+                donors=[dict_donor],
+            )
+            bad_sc = ScorecardSpec.model_validate(
+                {
+                    "schema_version": "wsp-scorecard/v1",
+                    "recipe_slug": dict_recipe.slug,
+                    "recipe_sha256": "0" * 64,
+                    "dataset_name": "unit_holdout.jsonl",
+                    "dataset_n": 100,
+                    "dataset_md5": "0" * 32,
+                    "metrics": {"a|b": 0.5},
+                    "n_errors": 1,
+                    "vs_base": {"delta": 0.1, "ci95": [0.0, 0.2], "perm_p": 0.001},
+                    "vs_spectrum_matched_randctrl": {"delta": 0.1, "ci95": [0.0, 0.2], "perm_p": 0.001},
+                    "guardrails_passed": True,
+                }
+            )
+            edge_card = render_model_card(peft_dir, destination="alice/repo@v0.1", scorecard=bad_sc, recipe=dict_recipe)
+            self.assertIn("per-layer dict (`2` entries)", edge_card)
+            self.assertIn(r"`a\|b`", edge_card)
+            self.assertIn("`PRESET (see scorecard)`", edge_card)
+            self.assertIn('adapter_id = "<local-path-or-hf-repo>"', edge_card)
+            self.assertNotIn("https://huggingface.co/./local/", edge_card)
+            self.assertIn("dtype=torch.bfloat16", edge_card)
+
+            # Merged format omits `lora` tag and uses standalone checkpoint wording.
+            merged_dir = root / "merged_cart"
+            merged_dir.mkdir()
+            save_file({"w": torch.zeros((2, 2))}, str(merged_dir / "model.safetensors"))
+            merged_card = render_model_card(merged_dir, destination="alice/merged-demo")
+            self.assertNotIn("- lora\n", merged_card)
+            self.assertIn("run standalone", merged_card)
+            self.assertNotIn("LoRA dtype", merged_card)
 
     def test_huggingface_publisher_and_dry_run(self):
         with tempfile.TemporaryDirectory() as tmp:
