@@ -60,6 +60,7 @@ _GH_ALLOWED_HOSTS: frozenset[str] = frozenset(
     {"api.github.com", "github.com", "objects.githubusercontent.com"}
 )
 _GH_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class PoolBusyError(RuntimeError):
@@ -605,50 +606,38 @@ class CartridgeResolver:
             if ptr_path.is_file():
                 try:
                     ptr = json.loads(ptr_path.read_text(encoding="utf-8"))
-                    dir_name = str(ptr.get("dir") or "")
-                    expected_digest = str(ptr.get("digest") or "")
+                    if not isinstance(ptr, dict):
+                        raise ValueError("Pointer JSON must be an object.")
+                    dir_name = ptr.get("dir")
+                    expected_digest = ptr.get("digest")
+                    if not isinstance(expected_digest, str) or not _SHA256_HEX_RE.fullmatch(expected_digest):
+                        raise ValueError("Pointer missing valid full SHA256 digest.")
                     if (
-                        dir_name
-                        and "/" not in dir_name
-                        and "\\" not in dir_name
-                        and ".." not in dir_name
-                        and "\x00" not in dir_name
+                        not isinstance(dir_name, str)
+                        or not dir_name
+                        or "/" in dir_name
+                        or "\\" in dir_name
+                        or ".." in dir_name
+                        or "\x00" in dir_name
+                        or not dir_name.startswith(f"{cache_key}-")
                     ):
-                        cached = self.cache_dir / dir_name
-                        if cached.is_dir():
-                            validate_cartridge_dir(cached, max_cartridge_bytes=self.max_cartridge_bytes)
-                            digest = _hash_cartridge_dir(cached)
-                            if not expected_digest or digest == expected_digest:
-                                return ResolvedCartridge(
-                                    spec.name, f"{_safe_slug(spec.name)}-{digest[:8]}", cached, digest
-                                )
-                            logger.warning(
-                                "URI cache pointer digest mismatch for %r; re-fetching instead of falling back.",
-                                spec.name,
-                            )
-                        else:
-                            logger.warning(
-                                "URI cache pointer target missing for %r; re-fetching instead of falling back.",
-                                spec.name,
-                            )
-                except (OSError, ValueError, json.JSONDecodeError, CartridgeSecurityError) as exc:
+                        raise ValueError(f"Pointer dir {dir_name!r} is invalid for cache key {cache_key!r}.")
+                    cached = self.cache_dir / dir_name
+                    if not cached.is_dir():
+                        raise FileNotFoundError(f"Pointer target {dir_name!r} missing.")
+                    validate_cartridge_dir(cached, max_cartridge_bytes=self.max_cartridge_bytes)
+                    digest = _hash_cartridge_dir(cached)
+                    if digest != expected_digest:
+                        raise ValueError("Pointer target digest mismatch.")
+                    return ResolvedCartridge(
+                        spec.name, f"{_safe_slug(spec.name)}-{digest[:8]}", cached, digest
+                    )
+                except (OSError, ValueError, TypeError, json.JSONDecodeError, CartridgeSecurityError) as exc:
                     logger.warning(
-                        "Failed to read URI cache pointer for %r (%s); re-fetching.",
+                        "Invalid or stale URI cache pointer for %r (%s); re-fetching.",
                         spec.name,
                         exc,
                     )
-            else:
-                # Legacy cache without a pointer file yet.
-                matches = sorted(self.cache_dir.glob(f"{cache_key}-*"))
-                for cached in reversed(matches):
-                    if cached.is_dir():
-                        validate_cartridge_dir(cached, max_cartridge_bytes=self.max_cartridge_bytes)
-                        digest = _hash_cartridge_dir(cached)
-                        if commit_pointer:
-                            self._write_uri_pointer(cache_key, digest, cached.name)
-                        return ResolvedCartridge(
-                            spec.name, f"{_safe_slug(spec.name)}-{digest[:8]}", cached, digest
-                        )
 
         tmp = Path(tempfile.mkdtemp(prefix="wsp-fetch-", dir=self.cache_dir))
         try:
@@ -842,39 +831,31 @@ class LoraSlotPool:
         return [str(m) for m in models]
 
     def release_and_reconcile_if_absent(self, backend_idx: int, adapter_name: str) -> bool:
-        """Confirm via `list_models()` whether `adapter_name` is absent; reconcile and release ref.
+        """Confirm via `list_models()` whether `adapter_name` is absent and invalidate only that slot.
 
         Returns True when the backend confirmed `adapter_name` is absent (e.g. after backend restart),
-        allowing the caller to reload and retry safely.
+        indicating the caller's ref on that generation has been dropped and it may reload and retry.
         """
+        with self._lock:
+            orig_entry = self._slots[backend_idx].get(adapter_name)
+        if orig_entry is None:
+            return False
         models = self._safe_list_models(backend_idx)
         if models is None or adapter_name in models:
             return False
-        reported = {mid for mid in models if mid != self.base_model}
         with self._lock:
             pool = self._slots[backend_idx]
-            entry = pool.get(adapter_name)
-            if entry is not None:
-                entry.inflight = max(0, entry.inflight - 1)
-                entry.last_used = time.monotonic()
-                if entry.inflight == 0 and not entry.loading and not entry.unloading:
-                    del pool[adapter_name]
-                else:
-                    entry.pending_unload = True
-            for name in list(pool.keys()):
-                if name in reported:
-                    continue
-                other = pool[name]
-                if other.loading or other.unloading:
-                    continue
-                if other.inflight == 0:
-                    del pool[name]
-                else:
-                    other.pending_unload = True
-            for mid in sorted(reported):
-                if mid in pool or len(pool) >= self.max_loras[backend_idx]:
-                    continue
-                pool[mid] = _SlotEntry(adapter_name=mid, local_path="", pending_unload=True)
+            cur = pool.get(adapter_name)
+            if cur is not orig_entry:
+                # Another thread already invalidated (and possibly reloaded) this adapter;
+                # never touch the newer slot entry or any unrelated adapter.
+                return True
+            cur.inflight = max(0, cur.inflight - 1)
+            cur.last_used = time.monotonic()
+            if cur.inflight == 0 and not cur.loading and not cur.unloading:
+                del pool[adapter_name]
+            else:
+                cur.pending_unload = True
         return True
 
     def reconcile_backend(self, backend_idx: int) -> None:
