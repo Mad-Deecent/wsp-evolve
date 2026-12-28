@@ -17,6 +17,16 @@
       "slug": "r1-distill-qwen-1.5b/oe-tapered-safe-r16",
       "recipe": "r1-distill-qwen-1.5b/oe-tapered-safe-r16/recipe.yaml",
       "scorecard": "r1-distill-qwen-1.5b/oe-tapered-safe-r16/scorecard.json"
+    },
+    {
+      "slug": "qwen3-8b/gguk2on-math-r16",
+      "recipe": "qwen3-8b/gguk2on-math-r16/recipe.yaml",
+      "scorecard": "qwen3-8b/gguk2on-math-r16/scorecard.json"
+    },
+    {
+      "slug": "qwen3-8b/nemotron-orch-r16",
+      "recipe": "qwen3-8b/nemotron-orch-r16/recipe.yaml",
+      "scorecard": "qwen3-8b/nemotron-orch-r16/scorecard.json"
     }
   ]
 }
