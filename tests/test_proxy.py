@@ -1220,13 +1220,102 @@ def test_malformed_uri_pointers_trigger_refetch(tmp_path: Path) -> None:
     assert _hash_cartridge_dir(r_fixed.local_path) == expected_digest
     assert "TAMPERED" not in (r_fixed.local_path / "adapter_config.json").read_text(encoding="utf-8")
 
-    # Case 3: dir from wrong cache_key prefix.
+    # Case 3: existing valid matching-digest dir under a different cache_key prefix.
+    wrong_dir = cache_dir / f"other-key-{expected_digest[:12]}"
+    shutil.copytree(src, wrong_dir)
     ptr_path.write_text(
-        json.dumps({"digest": expected_digest, "dir": f"other-key-{expected_digest[:12]}"}),
+        json.dumps({"digest": expected_digest, "dir": wrong_dir.name}),
         encoding="utf-8",
     )
     assert resolver.resolve(spec).content_hash == expected_digest
     assert len(fetches) == 4
+
+
+def test_concurrent_cold_resolve_never_overwrites_swap_pointer(tmp_path: Path) -> None:
+    import shutil
+
+    from wsp_evolve.proxy import _hash_cartridge_dir
+
+    dir_a = _make_dummy_cartridge(tmp_path / "race_a", marker="A")
+    dir_b = _make_dummy_cartridge(tmp_path / "race_b", marker="B")
+    digest_a = _hash_cartridge_dir(dir_a)
+    digest_b = _hash_cartridge_dir(dir_b)
+    assert digest_a != digest_b
+
+    cache_dir = tmp_path / "empty_race_cache"
+    spec = RouteSpec(name="role/race", uri="hf://example-org/cold-vs-swap-pointer")
+    resolver = CartridgeResolver(cache_dir)
+
+    swap_preload_entered = threading.Barrier(2, timeout=5)
+    cold_fetch_entered = threading.Barrier(2, timeout=5)
+    swap_committed = threading.Barrier(2, timeout=5)
+
+    def _fake_fetch(_repo_spec: str, dest: Path) -> None:
+        tname = threading.current_thread().name
+        if tname == "t-swap":
+            src = dir_a
+        else:
+            # Cold fetch starts while swap is paused during preload, and finishes only
+            # AFTER swap has committed A and published A's pointer.
+            cold_fetch_entered.wait()
+            swap_committed.wait()
+            src = dir_b
+        for item in src.iterdir():
+            shutil.copy2(item, dest / item.name)
+
+    resolver._fetch_hf = _fake_fetch  # type: ignore[method-assign]
+
+    with _MockVLLM() as backend:
+        cfg = ProxyConfig(
+            base_model="mock-base-1.5b",
+            backends=(BackendConfig(url=backend.url, max_loras=2),),
+            routes={"role/race": spec},
+        )
+        proxy = CartridgeProxyServer(cfg, resolver, port=0, admin_port=0)
+        orig_acquire = proxy.pool.acquire
+
+        def _hooked_acquire(idx: int, name: str, path: Path | str) -> None:
+            if threading.current_thread().name == "t-swap":
+                swap_preload_entered.wait()
+                cold_fetch_entered.wait()
+            orig_acquire(idx, name, path)
+
+        proxy.pool.acquire = _hooked_acquire  # type: ignore[method-assign]
+        cold_result: list[str] = []
+        errors: list[BaseException] = []
+
+        def _swap_worker() -> None:
+            try:
+                proxy.swap_route("role/race", spec)
+                swap_committed.wait()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def _cold_worker() -> None:
+            try:
+                swap_preload_entered.wait()
+                res = proxy._get_or_resolve_route("role/race")
+                assert res is not None
+                cold_result.append(res.content_hash)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t_swap = threading.Thread(target=_swap_worker, name="t-swap")
+        t_cold = threading.Thread(target=_cold_worker, name="t-cold")
+        t_swap.start()
+        t_cold.start()
+        t_swap.join(timeout=10)
+        t_cold.join(timeout=10)
+
+        assert not errors
+        live_digest = proxy._resolved["role/race"].content_hash
+        assert live_digest == digest_a
+        assert cold_result == [digest_a]
+
+        # Fresh resolver (restart) MUST match the live digest A (never overwritten by B).
+        fresh = CartridgeResolver(cache_dir)
+        fresh._fetch_hf = lambda _s, _d: (_ for _ in ()).throw(AssertionError("should hit pointer"))  # type: ignore[method-assign]
+        assert fresh.resolve(spec).content_hash == live_digest
 
 
 def test_a_to_b_to_a_swap_race_never_quarantines_active_adapter(tmp_path: Path) -> None:

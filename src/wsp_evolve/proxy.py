@@ -1356,11 +1356,13 @@ class CartridgeProxyServer:
             spec = self._route_specs.get(route_name)
         if spec is None:
             return None
-        resolved = self.resolver.resolve(spec)
+        resolved = self.resolver.resolve(spec, commit_pointer=False)
         with self._routes_lock:
             current = self._resolved.get(route_name)
             if current is not None:
                 return current
+            if spec.uri:
+                self.resolver.commit_uri_pointer(spec, resolved)
             self._resolved[route_name] = resolved
             return resolved
 
@@ -1386,10 +1388,11 @@ class CartridgeProxyServer:
             self.pool.acquire(target_idx, new_res.lora_name, new_res.local_path)
             drain_indices: list[int] = []
             try:
-                # Only advance the URI restart pointer once preload has succeeded.
-                if spec.uri:
-                    self.resolver.commit_uri_pointer(spec, new_res)
                 with self._routes_lock:
+                    # Serialize URI restart pointer commit with route installation so a
+                    # concurrent cold resolve can never overwrite a winning swap's pointer.
+                    if spec.uri:
+                        self.resolver.commit_uri_pointer(spec, new_res)
                     old_res = self._resolved.get(route_name)
                     self._route_specs[route_name] = spec
                     self._resolved[route_name] = new_res
