@@ -756,3 +756,748 @@ def test_relative_https_redirect_allowed_and_cross_host_strips_auth() -> None:
     )
     assert cross is not None
     assert cross.get_header("Authorization") is None
+
+
+def test_uri_cache_pointer_survives_restart_with_smaller_digest(tmp_path: Path) -> None:
+    import shutil
+
+    from wsp_evolve.proxy import _hash_cartridge_dir
+
+    # Construct two valid cartridges whose SHA256 digests are ordered low < high.
+    candidates: list[tuple[str, Path]] = []
+    for i in range(16):
+        d = _make_dummy_cartridge(tmp_path / f"cand_{i}", marker=f"m{i}")
+        candidates.append((_hash_cartridge_dir(d), d))
+    candidates.sort(key=lambda item: item[0])
+    low_digest, low_dir = candidates[0]
+    high_digest, high_dir = candidates[-1]
+    assert low_digest < high_digest
+
+    cache_dir = tmp_path / "cache"
+    spec = RouteSpec(name="role/refresh", uri="hf://example-org/example-cartridge")
+    resolver = CartridgeResolver(cache_dir)
+
+    queue = [high_dir, low_dir]
+
+    def _fake_fetch(_repo_spec: str, dest: Path) -> None:
+        src = queue.pop(0)
+        for item in src.iterdir():
+            shutil.copy2(item, dest / item.name)
+
+    resolver._fetch_hf = _fake_fetch  # type: ignore[method-assign]
+    r1 = resolver.resolve(spec)
+    assert r1.content_hash == high_digest
+
+    # Refresh to a lexicographically smaller digest (high -> low).
+    r2 = resolver.resolve(spec, force_refresh=True)
+    assert r2.content_hash == low_digest
+
+    # Fresh resolver (simulating restart) must restore low_digest, NOT high_digest.
+    fresh = CartridgeResolver(cache_dir)
+
+    def _must_not_fetch(_repo_spec: str, _dest: Path) -> None:
+        raise AssertionError("Should hit pointer cache without re-fetching")
+
+    fresh._fetch_hf = _must_not_fetch  # type: ignore[method-assign]
+    r3 = fresh.resolve(spec)
+    assert r3.content_hash == low_digest
+    assert r3.local_path == r2.local_path
+
+    # Mutating an existing cached file must trigger re-fetch AND overwrite the corrupt entry.
+    corrupt_cfg = r2.local_path / "adapter_config.json"
+    corrupt_cfg.write_text(json.dumps({"r": 4, "lora_alpha": 4, "marker": "CORRUPTED"}), encoding="utf-8")
+    fetched: list[str] = []
+
+    def _refetch(_repo_spec: str, dest: Path) -> None:
+        fetched.append("yes")
+        for item in low_dir.iterdir():
+            shutil.copy2(item, dest / item.name)
+
+    fresh._fetch_hf = _refetch  # type: ignore[method-assign]
+    r4 = fresh.resolve(spec)
+    assert fetched == ["yes"]
+    assert r4.content_hash == low_digest
+    assert _hash_cartridge_dir(r4.local_path) == low_digest
+    assert "CORRUPTED" not in (r4.local_path / "adapter_config.json").read_text(encoding="utf-8")
+
+    # If the pointer target disappears, resolver must re-fetch rather than resurrect stale high_digest.
+    shutil.rmtree(r4.local_path)
+    fetched.clear()
+    r5 = fresh.resolve(spec)
+    assert fetched == ["yes"]
+    assert r5.content_hash == low_digest
+    assert _hash_cartridge_dir(r5.local_path) == low_digest
+
+
+def test_long_uri_and_name_round_trip_without_hash_truncation(tmp_path: Path) -> None:
+    import hashlib
+    import shutil
+
+    src_a = _make_dummy_cartridge(tmp_path / "src_a", marker="alpha")
+    src_b = _make_dummy_cartridge(tmp_path / "src_b", marker="beta")
+    cache_dir = tmp_path / "cache"
+    long_name = "role/" + "x" * 72
+    shared_prefix = "hf://example-org/" + "very-long-cartridge-repo-name-" * 3
+    uri_a = f"{shared_prefix}variant-a"
+    uri_b = f"{shared_prefix}variant-b"
+    assert len(uri_a) > 80 and len(uri_b) > 80
+    hash_a = hashlib.sha256(uri_a.encode("utf-8")).hexdigest()[:16]
+    hash_b = hashlib.sha256(uri_b.encode("utf-8")).hexdigest()[:16]
+
+    resolver = CartridgeResolver(cache_dir)
+    resolver._fetch_hf = lambda spec, dest: [  # type: ignore[method-assign]
+        shutil.copy2(f, dest / f.name)
+        for f in (src_a if spec.endswith("variant-a") else src_b).iterdir()
+    ]
+
+    ra = resolver.resolve(RouteSpec(name=long_name, uri=uri_a))
+    rb = resolver.resolve(RouteSpec(name=long_name, uri=uri_b))
+    assert hash_a in ra.local_path.name
+    assert hash_b in rb.local_path.name
+    assert ra.local_path != rb.local_path
+
+    # Fresh resolver finds both cached entries without re-fetching.
+    fresh = CartridgeResolver(cache_dir)
+    fresh._fetch_hf = lambda _s, _d: (_ for _ in ()).throw(AssertionError("unexpected fetch"))  # type: ignore[method-assign]
+    assert fresh.resolve(RouteSpec(name=long_name, uri=uri_a)).local_path == ra.local_path
+    assert fresh.resolve(RouteSpec(name=long_name, uri=uri_b)).local_path == rb.local_path
+
+
+def test_pool_local_path_mismatch_restart_and_ambiguous_load_reconcile(tmp_path: Path) -> None:
+    from wsp_evolve.proxy import LoraSlotPool
+
+    c1 = _make_dummy_cartridge(tmp_path / "p1", marker="1")
+    c2 = _make_dummy_cartridge(tmp_path / "p2", marker="2")
+
+    class _FakeBackend:
+        base_url = "http://mock"
+
+        def __init__(self) -> None:
+            self.loaded: dict[str, str] = {}
+            self.loads: list[tuple[str, str]] = []
+            self.unloads: list[str] = []
+            self.timeout_after_commit_load: set[str] = set()
+            self.timeout_after_commit_unload: set[str] = set()
+
+        def list_models(self) -> list[str]:
+            return ["base"] + sorted(self.loaded)
+
+        def load_cartridge(self, name: str, path: Path | str) -> None:
+            p = str(Path(path).resolve())
+            self.loads.append((name, p))
+            self.loaded[name] = p
+            if name in self.timeout_after_commit_load:
+                self.timeout_after_commit_load.remove(name)
+                raise TimeoutError("simulated read timeout after commit")
+
+        def unload_cartridge(self, name: str) -> None:
+            self.unloads.append(name)
+            self.loaded.pop(name, None)
+            if name in self.timeout_after_commit_unload:
+                self.timeout_after_commit_unload.remove(name)
+                raise TimeoutError("simulated unload timeout after commit")
+
+    bk = _FakeBackend()
+    pool = LoraSlotPool([bk], [2], "base")  # type: ignore[list-item]
+
+    # (a) Warm-hit local_path mismatch triggers unload + reload.
+    pool.acquire(0, "same-name", c1)
+    pool.release(0, "same-name")
+    pool.acquire(0, "same-name", c2)
+    pool.release(0, "same-name")
+    assert bk.unloads == ["same-name"]
+    assert bk.loads == [("same-name", str(c1.resolve())), ("same-name", str(c2.resolve()))]
+    assert pool.snapshot()["misses"] == 2
+    assert pool.snapshot()["hits"] == 0
+
+    # (b) Pre-existing unknown adapter is never served blindly; restart clears stale local slot state.
+    bk.loaded["preexisting"] = "/unknown/adapter"
+    pool.reconcile_backend(0)
+    pool.acquire(0, "preexisting", c1)
+    pool.release(0, "preexisting")
+    assert "preexisting" in bk.unloads
+    assert bk.loaded["preexisting"] == str(c1.resolve())
+
+    # Simulate backend restart (all loaded adapters disappear).
+    bk.loaded.clear()
+    bk.unloads.clear()
+    pool.reconcile_backend(0)
+    assert pool.snapshot()["backends"][0]["slots"] == []
+    pool.acquire(0, "preexisting", c1)
+    pool.release(0, "preexisting")
+    assert bk.unloads == []  # did not try to unload absent adapter after restart
+
+    # (c) Timed-out load AFTER commit quarantines (never orphans or blindly trusts unverified ID) and reloads cleanly.
+    bk.timeout_after_commit_load.add("late-commit")
+    loads_before = len(bk.loads)
+    with pytest.raises(TimeoutError):
+        pool.acquire(0, "late-commit", c1)
+    assert "late-commit" in bk.loaded
+    q_slots = [s for s in pool.snapshot()["backends"][0]["slots"] if s["adapter_name"] == "late-commit"]
+    assert len(q_slots) == 1
+    assert q_slots[0]["pending_unload"] is True
+    assert q_slots[0]["inflight"] == 0
+    # Next acquire unloads the unverified adapter and reloads c1 cleanly.
+    bk.unloads.clear()
+    pool.acquire(0, "late-commit", c1)
+    pool.release(0, "late-commit")
+    assert bk.unloads == ["late-commit"]
+    assert len(bk.loads) == loads_before + 2
+    hits_before = pool.snapshot()["hits"]
+    pool.acquire(0, "late-commit", c1)
+    pool.release(0, "late-commit")
+    assert pool.snapshot()["hits"] == hits_before + 1
+
+    # (d) Timed-out load BEFORE commit with a pre-existing same-name adapter MUST NOT return success!
+    bk.loaded["collision"] = "/foreign/unverified"
+    bk.unloads.clear()
+
+    def _timeout_before_commit(name: str, path: Path | str) -> None:
+        raise TimeoutError("timed out before commit")
+
+    orig_load = bk.load_cartridge
+    bk.load_cartridge = _timeout_before_commit  # type: ignore[method-assign]
+    with pytest.raises(TimeoutError):
+        pool.acquire(0, "collision", c1)
+    # Foreign adapter must stay quarantined (never treated as verified warm hit).
+    col_slots = [s for s in pool.snapshot()["backends"][0]["slots"] if s["adapter_name"] == "collision"]
+    assert len(col_slots) == 1 and col_slots[0]["pending_unload"] is True
+    # Once load recovers, next acquire unloads foreign adapter and loads c1 cleanly.
+    bk.load_cartridge = orig_load  # type: ignore[method-assign]
+    pool.acquire(0, "collision", c1)
+    pool.release(0, "collision")
+    assert "collision" in bk.unloads
+    assert bk.loaded["collision"] == str(c1.resolve())
+
+    # (e) Timed-out unload where backend actually removed adapter clears local slot cleanly.
+    bk.timeout_after_commit_unload.add("late-commit")
+    unloaded = pool.mark_drain("late-commit")
+    assert unloaded == [0]
+    assert all(s["adapter_name"] != "late-commit" for s in pool.snapshot()["backends"][0]["slots"])
+
+
+def test_http_path_auto_recovers_after_backend_only_restart(tmp_path: Path) -> None:
+    cart = _make_dummy_cartridge(tmp_path / "restart_cart", marker="v1")
+    resolver = CartridgeResolver(tmp_path / "cache")
+    with _MockVLLM() as backend:
+        cfg = ProxyConfig(
+            base_model="mock-base-1.5b",
+            backends=(BackendConfig(url=backend.url, max_loras=2),),
+            routes={"role/a": RouteSpec(name="role/a", path=str(cart))},
+        )
+        with CartridgeProxyServer(cfg, resolver, port=0, admin_port=0) as proxy:
+            code1, body1, _ = _http_post_json(
+                f"{proxy.url}/chat/completions", {"model": "role/a", "messages": []}
+            )
+            assert code1 == 200
+            lora_name = body1["model"]
+            assert len(backend.load_calls) == 1
+
+            # Simulate backend-only restart WITHOUT calling reconcile_backend manually.
+            with backend.lock:
+                backend.loaded.clear()
+
+            # Next HTTP request hits 404 upstream, auto-reconciles, reloads, and succeeds with 200.
+            code2, body2, _ = _http_post_json(
+                f"{proxy.url}/chat/completions", {"model": "role/a", "messages": []}
+            )
+            assert code2 == 200
+            assert body2["model"] == lora_name
+            assert len(backend.load_calls) == 2
+
+
+def test_failed_swap_does_not_advance_uri_restart_pointer(tmp_path: Path) -> None:
+    import shutil
+
+    v1_dir = _make_dummy_cartridge(tmp_path / "swap_v1", marker="v1")
+    v2_dir = _make_dummy_cartridge(tmp_path / "swap_v2", marker="v2")
+    cache_dir = tmp_path / "cache"
+    spec = RouteSpec(name="role/uri", uri="hf://example-org/swap-pointer-test")
+
+    resolver = CartridgeResolver(cache_dir)
+    current_src = [v1_dir]
+
+    def _fake_fetch(_repo_spec: str, dest: Path) -> None:
+        for item in current_src[0].iterdir():
+            shutil.copy2(item, dest / item.name)
+
+    resolver._fetch_hf = _fake_fetch  # type: ignore[method-assign]
+
+    with _MockVLLM() as backend:
+        cfg = ProxyConfig(
+            base_model="mock-base-1.5b",
+            backends=(BackendConfig(url=backend.url, max_loras=2),),
+            routes={"role/uri": spec},
+        )
+        proxy = CartridgeProxyServer(cfg, resolver, port=0, admin_port=0)
+        # Initial resolution + warm load commits v1 pointer.
+        bidx, r1 = proxy._acquire_current_route("role/uri")
+        assert r1 is not None
+        v1_digest = r1.content_hash
+        proxy.pool.release(bidx, r1.lora_name)
+
+        # Fail preload on swap to v2; pointer must remain on v1!
+        current_src[0] = v2_dir
+        orig_acquire = proxy.pool.acquire
+
+        def _fail_preload(idx: int, name: str, path: Path | str) -> None:
+            raise RuntimeError("simulated preload failure")
+
+        proxy.pool.acquire = _fail_preload  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="simulated preload failure"):
+            proxy.swap_route("role/uri", spec)
+
+        fresh = CartridgeResolver(cache_dir)
+        fresh._fetch_hf = lambda _s, _d: (_ for _ in ()).throw(AssertionError("should read v1 pointer"))  # type: ignore[method-assign]
+        assert fresh.resolve(spec).content_hash == v1_digest
+
+        # Once preload succeeds, pointer advances to v2 and survives restart.
+        proxy.pool.acquire = orig_acquire  # type: ignore[method-assign]
+        sw = proxy.swap_route("role/uri", spec)
+        assert sw["swapped"] is True
+        v2_digest = proxy._resolved["role/uri"].content_hash
+        assert v2_digest != v1_digest
+
+        fresh2 = CartridgeResolver(cache_dir)
+        fresh2._fetch_hf = lambda _s, _d: (_ for _ in ()).throw(AssertionError("should read v2 pointer"))  # type: ignore[method-assign]
+        assert fresh2.resolve(spec).content_hash == v2_digest
+
+
+def test_failed_first_swap_with_empty_cache_never_publishes_candidate(tmp_path: Path) -> None:
+    import shutil
+
+    v1_dir = _make_dummy_cartridge(tmp_path / "first_v1", marker="v1")
+    cache_dir = tmp_path / "empty_cache"
+    spec = RouteSpec(name="role/first", uri="hf://example-org/first-swap-test")
+    resolver = CartridgeResolver(cache_dir)
+    fetch_count = 0
+
+    def _fake_fetch(_repo_spec: str, dest: Path) -> None:
+        nonlocal fetch_count
+        fetch_count += 1
+        for item in v1_dir.iterdir():
+            shutil.copy2(item, dest / item.name)
+
+    resolver._fetch_hf = _fake_fetch  # type: ignore[method-assign]
+
+    with _MockVLLM() as backend:
+        cfg = ProxyConfig(
+            base_model="mock-base-1.5b",
+            backends=(BackendConfig(url=backend.url, max_loras=2),),
+        )
+        proxy = CartridgeProxyServer(cfg, resolver, port=0, admin_port=0)
+
+        def _fail_preload(idx: int, name: str, path: Path | str) -> None:
+            raise RuntimeError("preload rejected")
+
+        proxy.pool.acquire = _fail_preload  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="preload rejected"):
+            proxy.swap_route("role/first", spec)
+
+    # Fresh resolver on initially empty cache must NOT reuse uncommitted candidate without fetching.
+    fresh = CartridgeResolver(cache_dir)
+    fresh_fetched = False
+
+    def _fresh_fetch(_repo_spec: str, dest: Path) -> None:
+        nonlocal fresh_fetched
+        fresh_fetched = True
+        for item in v1_dir.iterdir():
+            shutil.copy2(item, dest / item.name)
+
+    fresh._fetch_hf = _fresh_fetch  # type: ignore[method-assign]
+    fresh.resolve(spec)
+    assert fetch_count == 1
+    assert fresh_fetched is True
+
+
+def test_404_reconciliation_does_not_orphan_concurrent_adapter(tmp_path: Path) -> None:
+    from wsp_evolve.proxy import LoraSlotPool
+
+    ca = _make_dummy_cartridge(tmp_path / "ca404", marker="a")
+    cb = _make_dummy_cartridge(tmp_path / "cb404", marker="b")
+    snap_taken = threading.Barrier(2, timeout=5)
+    b_loaded = threading.Barrier(2, timeout=5)
+
+    class _InterleavedBackend:
+        base_url = "http://mock"
+
+        def __init__(self) -> None:
+            self.lock = threading.Lock()
+            self.loaded: dict[str, str] = {}
+
+        def list_models(self) -> list[str]:
+            with self.lock:
+                res = ["base"] + sorted(self.loaded)
+            if threading.current_thread().name == "t-reconcile":
+                snap_taken.wait()
+                b_loaded.wait()
+            return res
+
+        def load_cartridge(self, name: str, path: Path | str) -> None:
+            with self.lock:
+                self.loaded[name] = str(Path(path).resolve())
+
+        def unload_cartridge(self, name: str) -> None:
+            with self.lock:
+                self.loaded.pop(name, None)
+
+    bk = _InterleavedBackend()
+    pool = LoraSlotPool([bk], [4], "base")  # type: ignore[list-item]
+    pool.acquire(0, "adapter-a", ca)
+    # Simulate adapter-a vanishing on backend while still tracked in pool.
+    with bk.lock:
+        bk.loaded.pop("adapter-a", None)
+
+    reconcile_result: list[bool] = []
+    errors: list[BaseException] = []
+
+    def _reconcile_worker() -> None:
+        try:
+            reconcile_result.append(pool.release_and_reconcile_if_absent(0, "adapter-a"))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def _load_b_worker() -> None:
+        try:
+            snap_taken.wait()
+            pool.acquire(0, "adapter-b", cb)
+            pool.release(0, "adapter-b")
+            b_loaded.wait()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_reconcile_worker, name="t-reconcile")
+    t2 = threading.Thread(target=_load_b_worker, name="t-load-b")
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert not errors
+    assert reconcile_result == [True]
+    slot_names = [s["adapter_name"] for s in pool.snapshot()["backends"][0]["slots"]]
+    assert "adapter-a" not in slot_names
+    assert "adapter-b" in slot_names
+    assert "adapter-b" in bk.loaded
+
+
+def test_malformed_uri_pointers_trigger_refetch(tmp_path: Path) -> None:
+    import shutil
+
+    from wsp_evolve.proxy import _hash_cartridge_dir, _uri_cache_key
+
+    src = _make_dummy_cartridge(tmp_path / "ptr_src", marker="clean")
+    expected_digest = _hash_cartridge_dir(src)
+    cache_dir = tmp_path / "cache"
+    spec = RouteSpec(name="role/ptr", uri="hf://example-org/malformed-pointer-test")
+    cache_key = _uri_cache_key(spec.name, spec.uri)
+
+    resolver = CartridgeResolver(cache_dir)
+    fetches: list[int] = []
+
+    def _fetch(_s: str, dest: Path) -> None:
+        fetches.append(1)
+        for item in src.iterdir():
+            shutil.copy2(item, dest / item.name)
+
+    resolver._fetch_hf = _fetch  # type: ignore[method-assign]
+    r0 = resolver.resolve(spec)
+    assert len(fetches) == 1
+    ptr_path = resolver._uri_pointer_path(cache_key)
+
+    # Case 1: valid JSON array [] (must not raise AttributeError).
+    ptr_path.write_text("[]", encoding="utf-8")
+    assert resolver.resolve(spec).content_hash == expected_digest
+    assert len(fetches) == 2
+
+    # Case 2: missing digest with mutated cached content.
+    (r0.local_path / "adapter_config.json").write_text(
+        json.dumps({"r": 4, "lora_alpha": 4, "marker": "TAMPERED"}), encoding="utf-8"
+    )
+    ptr_path.write_text(json.dumps({"dir": r0.local_path.name}), encoding="utf-8")
+    r_fixed = resolver.resolve(spec)
+    assert len(fetches) == 3
+    assert _hash_cartridge_dir(r_fixed.local_path) == expected_digest
+    assert "TAMPERED" not in (r_fixed.local_path / "adapter_config.json").read_text(encoding="utf-8")
+
+    # Case 3: existing valid matching-digest dir under a different cache_key prefix.
+    wrong_dir = cache_dir / f"other-key-{expected_digest[:12]}"
+    shutil.copytree(src, wrong_dir)
+    ptr_path.write_text(
+        json.dumps({"digest": expected_digest, "dir": wrong_dir.name}),
+        encoding="utf-8",
+    )
+    assert resolver.resolve(spec).content_hash == expected_digest
+    assert len(fetches) == 4
+
+
+def test_concurrent_cold_resolve_never_overwrites_swap_pointer(tmp_path: Path) -> None:
+    import shutil
+
+    from wsp_evolve.proxy import _hash_cartridge_dir
+
+    dir_a = _make_dummy_cartridge(tmp_path / "race_a", marker="A")
+    dir_b = _make_dummy_cartridge(tmp_path / "race_b", marker="B")
+    digest_a = _hash_cartridge_dir(dir_a)
+    digest_b = _hash_cartridge_dir(dir_b)
+    assert digest_a != digest_b
+
+    cache_dir = tmp_path / "empty_race_cache"
+    spec = RouteSpec(name="role/race", uri="hf://example-org/cold-vs-swap-pointer")
+    resolver = CartridgeResolver(cache_dir)
+
+    swap_preload_entered = threading.Barrier(2, timeout=5)
+    cold_fetch_entered = threading.Barrier(2, timeout=5)
+    swap_committed = threading.Barrier(2, timeout=5)
+
+    def _fake_fetch(_repo_spec: str, dest: Path) -> None:
+        tname = threading.current_thread().name
+        if tname == "t-swap":
+            src = dir_a
+        else:
+            # Cold fetch starts while swap is paused during preload, and finishes only
+            # AFTER swap has committed A and published A's pointer.
+            cold_fetch_entered.wait()
+            swap_committed.wait()
+            src = dir_b
+        for item in src.iterdir():
+            shutil.copy2(item, dest / item.name)
+
+    resolver._fetch_hf = _fake_fetch  # type: ignore[method-assign]
+
+    with _MockVLLM() as backend:
+        cfg = ProxyConfig(
+            base_model="mock-base-1.5b",
+            backends=(BackendConfig(url=backend.url, max_loras=2),),
+            routes={"role/race": spec},
+        )
+        proxy = CartridgeProxyServer(cfg, resolver, port=0, admin_port=0)
+        orig_acquire = proxy.pool.acquire
+
+        def _hooked_acquire(idx: int, name: str, path: Path | str) -> None:
+            if threading.current_thread().name == "t-swap":
+                swap_preload_entered.wait()
+                cold_fetch_entered.wait()
+            orig_acquire(idx, name, path)
+
+        proxy.pool.acquire = _hooked_acquire  # type: ignore[method-assign]
+        cold_result: list[str] = []
+        errors: list[BaseException] = []
+
+        def _swap_worker() -> None:
+            try:
+                proxy.swap_route("role/race", spec)
+                swap_committed.wait()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def _cold_worker() -> None:
+            try:
+                swap_preload_entered.wait()
+                res = proxy._get_or_resolve_route("role/race")
+                assert res is not None
+                cold_result.append(res.content_hash)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t_swap = threading.Thread(target=_swap_worker, name="t-swap")
+        t_cold = threading.Thread(target=_cold_worker, name="t-cold")
+        t_swap.start()
+        t_cold.start()
+        t_swap.join(timeout=10)
+        t_cold.join(timeout=10)
+
+        assert not errors
+        live_digest = proxy._resolved["role/race"].content_hash
+        assert live_digest == digest_a
+        assert cold_result == [digest_a]
+
+        # Fresh resolver (restart) MUST match the live digest A (never overwritten by B).
+        fresh = CartridgeResolver(cache_dir)
+        fresh._fetch_hf = lambda _s, _d: (_ for _ in ()).throw(AssertionError("should hit pointer"))  # type: ignore[method-assign]
+        assert fresh.resolve(spec).content_hash == live_digest
+
+
+def test_a_to_b_to_a_swap_race_never_quarantines_active_adapter(tmp_path: Path) -> None:
+    ca = _make_dummy_cartridge(tmp_path / "ca", marker="A")
+    cb = _make_dummy_cartridge(tmp_path / "cb", marker="B")
+    spec_a = RouteSpec(name="r", path=str(ca))
+    spec_b = RouteSpec(name="r", path=str(cb))
+    resolver = CartridgeResolver(tmp_path / "cache")
+    lora_a = resolver.resolve(spec_a).lora_name
+
+    with _MockVLLM() as backend:
+        cfg = ProxyConfig(
+            base_model="mock-base-1.5b",
+            backends=(BackendConfig(url=backend.url, max_loras=4),),
+            routes={"r": spec_a},
+        )
+        proxy = CartridgeProxyServer(cfg, resolver, port=0, admin_port=0)
+        # Prime route r -> A and warm slot.
+        idx0, res0 = proxy._acquire_current_route("r")
+        assert res0 is not None and res0.lora_name == lora_a
+        proxy.pool.release(idx0, lora_a)
+
+        # Deterministic barrier choreography:
+        # 1. Thread 1 acquires A inside _acquire_current_route.
+        # 2. Barrier releases Thread 2 to swap A -> B while Thread 1 holds A.
+        # 3. Barrier lets Thread 2 swap B -> A concurrently with Thread 1's orphan check.
+        acquired_a = threading.Barrier(2, timeout=5)
+        swapped_to_b = threading.Barrier(2, timeout=5)
+        race_gate = threading.Barrier(2, timeout=5)
+        orig_acquire = proxy.pool.acquire
+        injected = False
+        inj_lock = threading.Lock()
+
+        def _wrapped_acquire(backend_idx: int, adapter_name: str, local_path: Path | str) -> None:
+            nonlocal injected
+            orig_acquire(backend_idx, adapter_name, local_path)
+            with inj_lock:
+                should_hook = (not injected) and adapter_name == lora_a and threading.current_thread().name == "req-thread"
+                if should_hook:
+                    injected = True
+            if should_hook:
+                acquired_a.wait()
+                swapped_to_b.wait()
+                race_gate.wait()
+
+        proxy.pool.acquire = _wrapped_acquire  # type: ignore[method-assign]
+        errors: list[BaseException] = []
+        result_holder: list[tuple[int, str | None]] = []
+
+        def _req_worker() -> None:
+            try:
+                bidx, res = proxy._acquire_current_route("r")
+                result_holder.append((bidx, res.lora_name if res else None))
+                if res is not None:
+                    proxy.pool.release(bidx, res.lora_name)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def _swap_worker() -> None:
+            try:
+                acquired_a.wait()
+                proxy.swap_route("r", spec_b)
+                swapped_to_b.wait()
+                race_gate.wait()
+                proxy.swap_route("r", spec_a)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_req_worker, name="req-thread")
+        t2 = threading.Thread(target=_swap_worker, name="swap-thread")
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+
+        assert not t1.is_alive() and not t2.is_alive()
+        # Any transient PoolBusyError during simultaneous drain/reload is safe,
+        # but newly active A must NEVER be left quarantined!
+        assert all(isinstance(e, Exception) and e.__class__.__name__ == "PoolBusyError" for e in errors)
+        # Ensure route r points to A and A is healthy (not pending_unload/unloading).
+        if proxy._resolved["r"].lora_name != lora_a:
+            proxy.swap_route("r", spec_a)
+        assert proxy._resolved["r"].lora_name == lora_a
+        slots = [
+            s
+            for b in proxy.pool.snapshot()["backends"]
+            for s in b["slots"]
+            if s["adapter_name"] == lora_a
+        ]
+        assert len(slots) == 1
+        assert slots[0]["pending_unload"] is False
+        assert slots[0]["unloading"] is False
+        assert lora_a in backend.loaded
+
+
+def test_admin_missing_host_duplicate_headers_sanitized_5xx_and_remote_auth(tmp_path: Path) -> None:
+    import socket
+    import urllib.parse
+
+    resolver = CartridgeResolver(tmp_path / "cache")
+    with _MockVLLM() as backend:
+        cfg = ProxyConfig(
+            base_model="mock-base-1.5b",
+            backends=(BackendConfig(url=backend.url, max_loras=2),),
+        )
+        with CartridgeProxyServer(cfg, resolver, port=0, admin_port=0, admin_token="adm-secret") as proxy:
+            ap = urllib.parse.urlsplit(proxy.admin_url)
+
+            def _raw_send(raw_req: bytes) -> tuple[int, str]:
+                with socket.create_connection((ap.hostname or "127.0.0.1", ap.port or 80), timeout=5) as sock:
+                    sock.sendall(raw_req)
+                    data = b""
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                head, _, body = data.partition(b"\r\n\r\n")
+                status_line = head.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+                code = int(status_line.split()[1])
+                return code, body.decode("utf-8", errors="replace")
+
+            # Missing Host -> 400
+            code, _ = _raw_send(
+                b"GET /admin/slots HTTP/1.1\r\nAuthorization: Bearer adm-secret\r\nConnection: close\r\n\r\n"
+            )
+            assert code == 400
+
+            # Duplicate security-sensitive headers -> 400
+            dup_cases = [
+                f"Host: 127.0.0.1:{ap.port}\r\nHost: 127.0.0.1:{ap.port}\r\nAuthorization: Bearer adm-secret\r\n",
+                f"Host: 127.0.0.1:{ap.port}\r\nAuthorization: Bearer adm-secret\r\nAuthorization: Bearer other\r\n",
+                f"Host: 127.0.0.1:{ap.port}\r\nAuthorization: Bearer adm-secret\r\nOrigin: https://a.example\r\nOrigin: https://b.example\r\n",
+                f"Host: 127.0.0.1:{ap.port}\r\nAuthorization: Bearer adm-secret\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\n",
+                f"Host: 127.0.0.1:{ap.port}\r\nAuthorization: Bearer adm-secret\r\nContent-Length: 0\r\nContent-Length: 0\r\n",
+                f"Host: 127.0.0.1:{ap.port}\r\nAuthorization: Bearer adm-secret\r\nX-Admin-Token: a\r\nX-Admin-Token: b\r\n",
+            ]
+            for hdrs in dup_cases:
+                code, body = _raw_send(
+                    f"GET /admin/slots HTTP/1.1\r\n{hdrs}Connection: close\r\n\r\n".encode("ascii")
+                )
+                assert code == 400, f"Expected 400 for {hdrs!r}, got {code}: {body}"
+
+            # Sanitized 5xx error response (no raw exception string leaked)
+            def _boom(_route: str, _spec: RouteSpec) -> dict[str, Any]:
+                raise RuntimeError("INTERNAL_SECRET_SENTINEL=/srv/keys/id_rsa")
+
+            proxy.swap_route = _boom  # type: ignore[method-assign]
+            c_dir = _make_dummy_cartridge(tmp_path / "boom")
+            code, err_body, _ = _http_post_json(
+                f"{proxy.admin_url}/admin/swap",
+                {"route": "role/a", "path": str(c_dir)},
+                headers={"Authorization": "Bearer adm-secret"},
+            )
+            assert code == 502
+            assert "INTERNAL_SECRET_SENTINEL" not in err_body["error"]["message"]
+            assert "/srv/keys/id_rsa" not in err_body["error"]["message"]
+            assert "RuntimeError" in err_body["error"]["message"]
+
+        # Authenticated remote admin access remains preserved with a valid Host header.
+        with CartridgeProxyServer(
+            cfg,
+            resolver,
+            port=0,
+            admin_host="0.0.0.0",
+            admin_port=0,
+            allow_remote_admin=True,
+            admin_token="remote-secret",
+        ) as remote_proxy:
+            rp = urllib.parse.urlsplit(remote_proxy.admin_url)
+            with socket.create_connection(("127.0.0.1", rp.port or 80), timeout=5) as sock:
+                sock.sendall(
+                    b"GET /admin/slots HTTP/1.1\r\n"
+                    b"Host: proxy.internal:8082\r\n"
+                    b"Authorization: Bearer remote-secret\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                resp_raw = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    resp_raw += chunk
+            status_line = resp_raw.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+            assert int(status_line.split()[1]) == 200

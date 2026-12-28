@@ -63,7 +63,7 @@ def _make_sample_peft_and_gguf(root: Path) -> tuple[Path, Path, RecipeSpec]:
     save_recipe(recipe, root / "recipe.yaml")
     delta = compile_delta(recipe, {"d1": bdir}, device="cpu")
     peft_dir = get_exporter("peft").export(delta, root / "peft_cart", lora_dtype="fp16")
-    gguf_file = get_exporter("gguf").export(delta, root / "cart.gguf", lora_dtype="fp16")
+    gguf_file = get_exporter("gguf").export(delta, root / "cart.gguf", lora_dtype="fp16", base_dir=root / "base")
     return peft_dir, gguf_file, recipe
 
 

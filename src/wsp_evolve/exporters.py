@@ -378,6 +378,7 @@ class GGUFLoRAExporter:
         lora_dtype: str | None = None,
         pad_to_rank: int | None = None,
         arch_name: str | None = None,
+        allow_arch_override: bool = False,
         base_dir: Path | str | None = None,
         num_attention_heads: int | None = None,
         num_key_value_heads: int | None = None,
@@ -405,19 +406,31 @@ class GGUFLoRAExporter:
                         )
                 base_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
 
-        if arch_name and arch_name.strip():
-            gguf_arch = arch_name.strip().lower()
+        cfg_model_type = str(base_cfg.get("model_type") or "").strip().lower()
+        cfg_gguf_arch = _CONFIG_MODEL_TYPE_TO_GGUF_ARCH.get(cfg_model_type, "")
+        explicit_arch = arch_name.strip().lower() if arch_name and arch_name.strip() else ""
+
+        if explicit_arch:
+            if cfg_gguf_arch and explicit_arch != cfg_gguf_arch and not allow_arch_override:
+                raise ValueError(
+                    f"Explicit arch_name={explicit_arch!r} contradicts config.json "
+                    f"model_type={cfg_model_type!r} (expected {cfg_gguf_arch!r}); "
+                    "pass allow_arch_override=True to override."
+                )
+            gguf_arch = explicit_arch
+        elif cfg_gguf_arch:
+            gguf_arch = cfg_gguf_arch
         elif base_cfg:
-            mt = str(base_cfg.get("model_type") or "").lower()
-            gguf_arch = _CONFIG_MODEL_TYPE_TO_GGUF_ARCH.get(mt, "")
-            if not gguf_arch:
-                if delta.arch.family in _KNOWN_GGUF_ARCHS:
-                    gguf_arch = delta.arch.family
-                else:
-                    raise ValueError(
-                        f"Unrecognized model_type {mt!r} in {base_dir}/config.json; "
-                        "pass an explicit arch_name= (e.g. 'qwen2' or 'llama')."
-                    )
+            raise ValueError(
+                f"Unrecognized model_type {cfg_model_type!r} in {base_dir}/config.json; "
+                "pass an explicit arch_name= (e.g. 'qwen2', 'qwen3', or 'llama')."
+            )
+        elif len(delta.arch.model_types) > 1:
+            raise ValueError(
+                f"Ambiguous architecture family {delta.arch.family!r} "
+                f"(covers {list(delta.arch.model_types)}); pass base_dir= (with config.json) "
+                "or an explicit arch_name= (e.g. 'qwen2', 'qwen3', or 'llama')."
+            )
         elif delta.arch.family in _KNOWN_GGUF_ARCHS:
             gguf_arch = delta.arch.family
         else:

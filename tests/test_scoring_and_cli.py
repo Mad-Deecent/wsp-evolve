@@ -180,6 +180,7 @@ class TestScoringAndCLI(unittest.TestCase):
                 rc = wsp_main([
                     "build", str(rp),
                     "--donor-basis", f"d1={bdir}",
+                    "--base-dir", str(root / "base"),
                     "--format", "gguf",
                     "--lora-dtype", "fp16",
                     "--device", "cpu",
