@@ -217,7 +217,12 @@ def check_config_parity(base_dir: Path, donor_dir: Path) -> dict[str, Any]:
 
 
 def _read_chat_template(model_dir: Path, tokenizer_cfg: Mapping[str, Any]) -> Any:
-    """Return chat_template from tokenizer_config.json or transformers 4.52+ chat_template.jinja."""
+    """Return standalone chat_template.jinja (transformers 4.52+ precedence) or tokenizer_config.json chat_template."""
+    jinja_path = model_dir / "chat_template.jinja"
+    if jinja_path.is_file():
+        text = jinja_path.read_text(encoding="utf-8").strip()
+        if text:
+            return text
     ct = tokenizer_cfg.get("chat_template")
     if isinstance(ct, str):
         stripped = ct.strip()
@@ -225,11 +230,6 @@ def _read_chat_template(model_dir: Path, tokenizer_cfg: Mapping[str, Any]) -> An
             return stripped
     elif ct is not None:
         return ct
-    jinja_path = model_dir / "chat_template.jinja"
-    if jinja_path.is_file():
-        text = jinja_path.read_text(encoding="utf-8").strip()
-        if text:
-            return text
     return None
 
 

@@ -535,7 +535,48 @@ class TestCoreAndExporters(unittest.TestCase):
             (base_dir / "chat_template.jinja").write_text("   \n", encoding="utf-8")
             self.assertTrue(check_tokenizer_parity(base_dir, donor_dir)["chat_template_match"])
 
+            # Standalone chat_template.jinja takes precedence over inline tokenizer_config.json
+            # Direction 1: identical inline templates, different standalone files -> mismatch
+            (base_dir / "tokenizer_config.json").write_text(
+                json.dumps({"bos_token": "<s>", "eos_token": "</s>", "chat_template": "INLINE_SAME"}),
+                encoding="utf-8",
+            )
+            (donor_dir / "tokenizer_config.json").write_text(
+                json.dumps({"bos_token": "<s>", "eos_token": "</s>", "chat_template": "INLINE_SAME"}),
+                encoding="utf-8",
+            )
+            (base_dir / "chat_template.jinja").write_text("FILE_A\n", encoding="utf-8")
+            (donor_dir / "chat_template.jinja").write_text("FILE_B\n", encoding="utf-8")
+            self.assertFalse(check_tokenizer_parity(base_dir, donor_dir)["chat_template_match"])
+
+            # Direction 2: different inline templates, identical standalone files -> match
+            (base_dir / "tokenizer_config.json").write_text(
+                json.dumps({"bos_token": "<s>", "eos_token": "</s>", "chat_template": "INLINE_A"}),
+                encoding="utf-8",
+            )
+            (donor_dir / "tokenizer_config.json").write_text(
+                json.dumps({"bos_token": "<s>", "eos_token": "</s>", "chat_template": "INLINE_B"}),
+                encoding="utf-8",
+            )
+            (base_dir / "chat_template.jinja").write_text("FILE_SHARED\n", encoding="utf-8")
+            (donor_dir / "chat_template.jinja").write_text("FILE_SHARED", encoding="utf-8")
+            self.assertTrue(check_tokenizer_parity(base_dir, donor_dir)["chat_template_match"])
+
+            # One-sided standalone override vs matching inline template -> mismatch
+            (base_dir / "tokenizer_config.json").write_text(
+                json.dumps({"bos_token": "<s>", "eos_token": "</s>", "chat_template": "SHARED"}),
+                encoding="utf-8",
+            )
+            (donor_dir / "tokenizer_config.json").write_text(
+                json.dumps({"bos_token": "<s>", "eos_token": "</s>", "chat_template": "SHARED"}),
+                encoding="utf-8",
+            )
+            (base_dir / "chat_template.jinja").write_text("OVERRIDE\n", encoding="utf-8")
+            (donor_dir / "chat_template.jinja").unlink()
+            self.assertFalse(check_tokenizer_parity(base_dir, donor_dir)["chat_template_match"])
+
             # List-format chat_template preserved unchanged
+            (base_dir / "chat_template.jinja").unlink()
             list_tpl = [{"name": "default", "template": "{{ content }}"}]
             (base_dir / "tokenizer_config.json").write_text(
                 json.dumps({"bos_token": "<s>", "eos_token": "</s>", "chat_template": list_tpl}),
