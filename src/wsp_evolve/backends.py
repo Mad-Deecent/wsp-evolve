@@ -101,10 +101,11 @@ class VLLMHotSwapBackend:
             if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"]
         ]
 
-    def load_cartridge(self, name: str, path: Path | str) -> None:
+    def load_cartridge(self, name: str, path: Path | str, *, is_remote_hf: bool = False) -> None:
+        lora_path = str(path) if is_remote_hf else str(Path(path).resolve())
         self._post(
             "/load_lora_adapter",
-            {"lora_name": name, "lora_path": str(Path(path).resolve()), "load_inplace": True},
+            {"lora_name": name, "lora_path": lora_path, "load_inplace": True},
         )
 
     def unload_cartridge(self, name: str) -> None:
