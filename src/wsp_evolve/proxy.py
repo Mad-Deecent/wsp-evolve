@@ -131,6 +131,18 @@ class ProxyConfig:
     routes: dict[str, RouteSpec] = field(default_factory=dict)
     max_loras_per_backend: int = 8
 
+    def __post_init__(self) -> None:
+        seen_modes: dict[tuple[str, str, int, str], bool] = {}
+        for bk in self.backends:
+            key = _normalize_backend_key(bk.url)
+            prev = seen_modes.get(key)
+            if prev is not None and prev != bk.remote_hf_passthrough:
+                raise ValueError(
+                    f"Backend URL {bk.url!r} cannot be configured with conflicting "
+                    "remote_hf_passthrough modes."
+                )
+            seen_modes[key] = bk.remote_hf_passthrough
+
 
 @dataclass(frozen=True)
 class ResolvedCartridge:
@@ -261,6 +273,15 @@ def _validate_http_url(url: str) -> str:
     return url.strip().rstrip("/")
 
 
+def _normalize_backend_key(url: str) -> tuple[str, str, int, str]:
+    parsed = urllib.parse.urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = parsed.path.rstrip("/")
+    return (scheme, host, port, path)
+
+
 def _validate_gh_segment(label: str, value: str) -> str:
     if not value or value in (".", "..") or not _GH_SEG_RE.fullmatch(value):
         raise CartridgeSecurityError(f"Invalid GitHub {label} segment {value!r}.")
@@ -304,7 +325,12 @@ def _parse_hf_passthrough_repo_id(uri: str) -> str:
 
 
 def _resolve_remote_hf_route(spec: RouteSpec) -> ResolvedCartridge:
-    """Build a deterministic `ResolvedCartridge` that passes a bare HF repo ID to a remote vLLM."""
+    """Build a deterministic `ResolvedCartridge` that passes a bare HF repo ID to a remote vLLM.
+
+    Note: `content_hash` hashes the normalized repo reference (`hf-passthrough:<owner>/<repo>`),
+    NOT immutable adapter weights. Same-URI swaps therefore report `unchanged` and do not refresh
+    modified upstream weights.
+    """
     repo_id = _parse_hf_passthrough_repo_id(spec.uri)
     digest = hashlib.sha256(f"hf-passthrough:{repo_id}".encode("utf-8")).hexdigest()
     lora_name = f"{_safe_slug(spec.name)}-{digest[:8]}"
@@ -456,7 +482,12 @@ def load_proxy_config(config_path: Path | str) -> ProxyConfig:
             raise ValueError(f"Route {rname!r} must be a mapping in {p}.")
         local_path = str(spec.get("path") or "").strip()
         recipe = str(spec.get("recipe") or "").strip()
-        uri = str(spec.get("uri") or "").strip()
+        raw_uri = spec.get("uri")
+        uri = "" if raw_uri is None else str(raw_uri)
+        if not uri.strip():
+            uri = ""
+        elif not _is_hf_uri(uri.lstrip()):
+            uri = uri.strip()
         if local_path:
             lp = Path(local_path)
             if not lp.is_absolute():
@@ -1303,6 +1334,21 @@ class LoraSlotPool:
                         self._misses += 1
                     return
 
+    def acquire_if_loaded(self, backend_idx: int, adapter_name: str) -> bool:
+        """Increment inflight on `adapter_name` if it is currently healthy and loaded on `backend_idx`."""
+        with self._lock:
+            entry = self._slots[backend_idx].get(adapter_name)
+            if (
+                entry is None
+                or entry.loading
+                or entry.pending_unload
+                or entry.unloading
+            ):
+                return False
+            entry.inflight += 1
+            entry.last_used = time.monotonic()
+            return True
+
     def release(self, backend_idx: int, adapter_name: str) -> None:
         """Decrement inflight refcount and unload if marked pending_unload with 0 remaining."""
         should_unload = False
@@ -1633,7 +1679,9 @@ class CartridgeProxyServer:
                         "lora_name": new_res.lora_name,
                     }
 
-            # Pre-load v2 on target backend (hold temporary ref so it cannot be evicted mid-swap).
+            incumbent_lora = old_res.lora_name if old_res is not None else None
+            # Pre-load v2 on target backend while pinning incumbent and v2 so a failed
+            # or capacity-constrained swap never evicts the currently serving adapter.
             eligible = self._eligible_backends(new_res)
             target_idx = (
                 self.pool.pick_backend(
@@ -1649,31 +1697,46 @@ class CartridgeProxyServer:
                     allowed_indices=eligible,
                 )
             )
-            if new_res.is_remote_hf:
-                self.pool.acquire(
-                    target_idx, new_res.lora_name, new_res.adapter_ref, is_remote_hf=True
-                )
-            else:
-                self.pool.acquire(target_idx, new_res.lora_name, new_res.local_path)
+            pinned_incumbent = (
+                self.pool.acquire_if_loaded(target_idx, incumbent_lora)
+                if incumbent_lora is not None
+                else False
+            )
             drain_indices: list[int] = []
             try:
-                with self._routes_lock:
-                    # Serialize URI restart pointer commit with route installation so a
-                    # concurrent cold resolve can never overwrite a winning swap's pointer.
-                    if spec.uri and not new_res.is_remote_hf:
-                        self.resolver.commit_uri_pointer(spec, new_res)
-                    old_res = self._resolved.get(route_name)
-                    self._route_specs[route_name] = spec
-                    self._resolved[route_name] = new_res
-                    self._swaps += 1
-                    still_referenced = (
-                        old_res is not None
-                        and any(r.lora_name == old_res.lora_name for r in self._resolved.values())
+                if new_res.is_remote_hf:
+                    self.pool.acquire(
+                        target_idx, new_res.lora_name, new_res.adapter_ref, is_remote_hf=True
                     )
-                    if old_res is not None and old_res.lora_name != new_res.lora_name and not still_referenced:
-                        drain_indices = self.pool.flag_drain(old_res.lora_name)
+                else:
+                    self.pool.acquire(target_idx, new_res.lora_name, new_res.local_path)
+                try:
+                    with self._routes_lock:
+                        # Serialize URI restart pointer commit with route installation so a
+                        # concurrent cold resolve can never overwrite a winning swap's pointer.
+                        if spec.uri and not new_res.is_remote_hf:
+                            self.resolver.commit_uri_pointer(spec, new_res)
+                        old_res = self._resolved.get(route_name)
+                        self._route_specs[route_name] = spec
+                        self._resolved[route_name] = new_res
+                        self._swaps += 1
+                        still_referenced = (
+                            old_res is not None
+                            and any(r.lora_name == old_res.lora_name for r in self._resolved.values())
+                        )
+                        if old_res is not None and old_res.lora_name != new_res.lora_name and not still_referenced:
+                            if pinned_incumbent and old_res.lora_name == incumbent_lora:
+                                drain_indices = self.pool.release_and_flag_drain(
+                                    target_idx, incumbent_lora
+                                )
+                                pinned_incumbent = False
+                            else:
+                                drain_indices = self.pool.flag_drain(old_res.lora_name)
+                finally:
+                    self.pool.release(target_idx, new_res.lora_name)
             finally:
-                self.pool.release(target_idx, new_res.lora_name)
+                if pinned_incumbent and incumbent_lora is not None:
+                    self.pool.release(target_idx, incumbent_lora)
 
             unloaded_now: list[int] = []
             if old_res is not None and drain_indices:
@@ -2101,11 +2164,17 @@ class CartridgeProxyServer:
                         if not isinstance(parsed, dict):
                             raise ValueError("Body must be a JSON object.")
                         route_name = str(parsed.get("route") or "").strip()
+                        raw_uri = parsed.get("uri")
+                        uri_val = "" if raw_uri is None else str(raw_uri)
+                        if not uri_val.strip():
+                            uri_val = ""
+                        elif not _is_hf_uri(uri_val.lstrip()):
+                            uri_val = uri_val.strip()
                         spec = RouteSpec(
                             name=route_name,
                             path=str(parsed.get("path") or "").strip(),
                             recipe=str(parsed.get("recipe") or "").strip(),
-                            uri=str(parsed.get("uri") or "").strip(),
+                            uri=uri_val,
                         )
                     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                         status_code = 400
