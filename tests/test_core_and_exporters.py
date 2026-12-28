@@ -575,6 +575,10 @@ class TestCoreAndExporters(unittest.TestCase):
             (donor_dir / "chat_template.jinja").unlink()
             self.assertFalse(check_tokenizer_parity(base_dir, donor_dir)["chat_template_match"])
 
+            # Blank standalone chat_template.jinja overrides inline template unconditionally -> mismatch
+            (base_dir / "chat_template.jinja").write_text("   \n", encoding="utf-8")
+            self.assertFalse(check_tokenizer_parity(base_dir, donor_dir)["chat_template_match"])
+
             # List-format chat_template preserved unchanged
             (base_dir / "chat_template.jinja").unlink()
             list_tpl = [{"name": "default", "template": "{{ content }}"}]
