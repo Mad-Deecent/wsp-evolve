@@ -13,12 +13,15 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Strip Authorization on cross-host redirects and forbid HTTPS->HTTP downgrades."""
 
     def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> urllib.request.Request | None:
+        resolved_url = urllib.parse.urljoin(req.full_url, newurl)
         old_parsed = urllib.parse.urlsplit(req.full_url)
-        new_parsed = urllib.parse.urlsplit(newurl)
+        new_parsed = urllib.parse.urlsplit(resolved_url)
         if old_parsed.scheme == "https" and new_parsed.scheme != "https":
-            raise urllib.error.HTTPError(newurl, code, "Refusing HTTPS->HTTP redirect", headers, fp)
-        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is not None and (old_parsed.netloc.lower() != new_parsed.netloc.lower()):
+            raise urllib.error.HTTPError(resolved_url, code, "Refusing HTTPS->HTTP redirect", headers, fp)
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved_url)
+        old_origin = ((old_parsed.hostname or "").lower(), old_parsed.port or (443 if old_parsed.scheme == "https" else 80))
+        new_origin = ((new_parsed.hostname or "").lower(), new_parsed.port or (443 if new_parsed.scheme == "https" else 80))
+        if new_req is not None and old_origin != new_origin:
             new_req.remove_header("Authorization")
             new_req.headers.pop("Authorization", None)
             new_req.unredirected_hdrs.pop("Authorization", None)

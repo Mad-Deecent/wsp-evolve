@@ -177,11 +177,14 @@ class _RefCountedLockMap:
                 self._entries[key] = slot
             slot[1] += 1
             lock: threading.Lock = slot[0]
-        lock.acquire()
+        acquired = False
         try:
+            lock.acquire()
+            acquired = True
             yield
         finally:
-            lock.release()
+            if acquired:
+                lock.release()
             with self._guard:
                 slot = self._entries.get(key)
                 if slot is not None:
@@ -202,15 +205,20 @@ class _StrictGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> urllib.request.Request | None:
+        resolved_url = urllib.parse.urljoin(req.full_url, newurl)
         old_parsed = urllib.parse.urlsplit(req.full_url)
-        new_parsed = urllib.parse.urlsplit(newurl)
+        new_parsed = urllib.parse.urlsplit(resolved_url)
         if new_parsed.scheme != "https":
-            raise CartridgeSecurityError(f"Refusing non-HTTPS redirect to {newurl!r}.")
+            raise CartridgeSecurityError(f"Refusing non-HTTPS redirect to {resolved_url!r}.")
         new_host = (new_parsed.hostname or "").lower()
         if new_host not in _GH_ALLOWED_HOSTS:
             raise CartridgeSecurityError(f"Refusing redirect to non-allowlisted host {new_host!r}.")
-        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is not None and new_host != (old_parsed.hostname or "").lower():
+        if new_parsed.port not in (None, 443):
+            raise CartridgeSecurityError(f"Refusing redirect to non-443 port {new_parsed.port!r}.")
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved_url)
+        old_origin = ((old_parsed.hostname or "").lower(), old_parsed.port or 443)
+        new_origin = (new_host, new_parsed.port or 443)
+        if new_req is not None and old_origin != new_origin:
             new_req.remove_header("Authorization")
             new_req.headers.pop("Authorization", None)
             new_req.unredirected_hdrs.pop("Authorization", None)
@@ -231,7 +239,10 @@ def load_proxy_config(config_path: Path | str) -> ProxyConfig:
     if not base_model:
         raise ValueError("Proxy config requires non-empty 'base_model'.")
 
-    default_max = int(raw.get("max_loras_per_backend", 8))
+    raw_default_max = raw.get("max_loras_per_backend", 8)
+    if isinstance(raw_default_max, bool):
+        raise ValueError("max_loras_per_backend must be an integer >= 1, not bool.")
+    default_max = int(raw_default_max)
     if default_max < 1:
         raise ValueError(f"max_loras_per_backend must be >= 1, got {default_max}.")
     raw_backends = raw.get("backends") or []
@@ -250,7 +261,10 @@ def load_proxy_config(config_path: Path | str) -> ProxyConfig:
                 api_key = os.environ.get(api_key_env, "")
                 if not api_key:
                     logger.warning("Backend %s specifies api_key_env=%r but env var is empty/unset.", url, api_key_env)
-            max_loras = int(entry.get("max_loras", default_max))
+            raw_max = entry.get("max_loras", default_max)
+            if isinstance(raw_max, bool):
+                raise ValueError(f"Backend {url} max_loras must be an integer >= 1, not bool.")
+            max_loras = int(raw_max)
             timeout_s = float(entry.get("timeout_s", 180.0))
             backends.append(
                 BackendConfig(url=url, api_key=api_key, max_loras=max_loras, timeout_s=timeout_s)
@@ -260,9 +274,15 @@ def load_proxy_config(config_path: Path | str) -> ProxyConfig:
 
     routes: dict[str, RouteSpec] = {}
     base_dir = p.parent
-    for name, spec in (raw.get("routes") or {}).items():
+    raw_routes = raw.get("routes")
+    if raw_routes is not None and not isinstance(raw_routes, dict):
+        raise ValueError(f"Proxy config 'routes' must be a mapping in {p}.")
+    for name, spec in (raw_routes or {}).items():
+        rname = str(name).strip()
+        if rname in routes:
+            raise ValueError(f"Duplicate route name {rname!r} in {p}.")
         if not isinstance(spec, dict):
-            raise ValueError(f"Route {name!r} must be a mapping in {p}.")
+            raise ValueError(f"Route {rname!r} must be a mapping in {p}.")
         local_path = str(spec.get("path") or "").strip()
         recipe = str(spec.get("recipe") or "").strip()
         uri = str(spec.get("uri") or "").strip()
@@ -275,9 +295,7 @@ def load_proxy_config(config_path: Path | str) -> ProxyConfig:
             cand = Path(recipe)
             if not cand.is_absolute() and (base_dir / cand).exists():
                 recipe = str((base_dir / cand).resolve())
-        routes[str(name).strip()] = RouteSpec(
-            name=str(name).strip(), path=local_path, recipe=recipe, uri=uri
-        )
+        routes[rname] = RouteSpec(name=rname, path=local_path, recipe=recipe, uri=uri)
 
     return ProxyConfig(
         base_model=base_model,
@@ -452,17 +470,22 @@ class CartridgeResolver:
             raise CartridgeSecurityError(
                 f"Remote recipe URL {spec.recipe!r} blocked by default (allow_remote_recipe_urls=False)."
             )
-        if self.allowed_local_roots and "://" not in spec.recipe:
-            rp = Path(spec.recipe)
-            if rp.is_absolute():
-                resolved_rp = rp.resolve()
-                if not any(
-                    resolved_rp == allowed or resolved_rp.is_relative_to(allowed)
-                    for allowed in self.allowed_local_roots
-                ):
-                    raise CartridgeSecurityError(
-                        f"Recipe path {resolved_rp} is outside allowed_local_roots."
-                    )
+        if "://" not in spec.recipe:
+            if ".." in Path(spec.recipe).parts and self.catalog and "://" in self.catalog:
+                raise CartridgeSecurityError(
+                    f"Path traversal not allowed in remote catalog recipe ref {spec.recipe!r}."
+                )
+            if self.allowed_local_roots:
+                rp = Path(spec.recipe)
+                if rp.is_absolute() or rp.exists() or ".." in rp.parts:
+                    resolved_rp = rp.resolve()
+                    if not any(
+                        resolved_rp == allowed or resolved_rp.is_relative_to(allowed)
+                        for allowed in self.allowed_local_roots
+                    ):
+                        raise CartridgeSecurityError(
+                            f"Recipe path {resolved_rp} is outside allowed_local_roots."
+                        )
 
         entry = resolve_recipe_ref(spec.recipe, catalog=self.catalog)
         recipe = entry.recipe
@@ -490,12 +513,14 @@ class CartridgeResolver:
         scheme, rest = spec.uri.split("://", 1)
         scheme = scheme.lower()
         rest = rest.strip("/")
-        uri_hash = hashlib.sha256(spec.uri.encode("utf-8")).hexdigest()[:12]
-        cached = self.cache_dir / f"{_safe_slug(spec.name)}-{uri_hash}"
-        if cached.is_dir() and not force_refresh:
-            validate_cartridge_dir(cached, max_cartridge_bytes=self.max_cartridge_bytes)
-            digest = _hash_cartridge_dir(cached)
-            return ResolvedCartridge(spec.name, f"{_safe_slug(spec.name)}-{digest[:8]}", cached, digest)
+        uri_hash = hashlib.sha256(spec.uri.encode("utf-8")).hexdigest()[:8]
+        if not force_refresh:
+            matches = sorted(self.cache_dir.glob(f"{_safe_slug(spec.name)}-{uri_hash}-*"))
+            for cached in reversed(matches):
+                if cached.is_dir():
+                    validate_cartridge_dir(cached, max_cartridge_bytes=self.max_cartridge_bytes)
+                    digest = _hash_cartridge_dir(cached)
+                    return ResolvedCartridge(spec.name, f"{_safe_slug(spec.name)}-{digest[:8]}", cached, digest)
 
         tmp = Path(tempfile.mkdtemp(prefix="wsp-fetch-", dir=self.cache_dir))
         try:
@@ -509,7 +534,8 @@ class CartridgeResolver:
                 raise ValueError(f"Unsupported cartridge URI scheme {scheme!r} in {spec.uri!r}.")
             validate_cartridge_dir(tmp, max_cartridge_bytes=self.max_cartridge_bytes)
             digest = _hash_cartridge_dir(tmp)
-            final_dir = self._stage_into_cache(spec.name, tmp, uri_hash, overwrite=force_refresh)
+            # Content-address directory by (slug, uri_hash, content_digest) so refreshes never overwrite in place.
+            final_dir = self._stage_into_cache(f"{spec.name}-{uri_hash}", tmp, digest, overwrite=False)
         except Exception:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
@@ -531,6 +557,9 @@ class CartridgeResolver:
         parts = [p for p in repo_id.split("/") if p]
         if len(parts) != 2:
             raise CartridgeSecurityError(f"Invalid hf:// repo ID {repo_id!r}; expected owner/repo.")
+        owner = _validate_gh_segment("HF owner", parts[0])
+        name = _validate_gh_segment("HF repo", parts[1])
+        repo_id = f"{owner}/{name}"
         token = os.environ.get("HF_TOKEN") or None
 
         # Pre-flight size check before pulling files into HF's global cache.
@@ -748,6 +777,7 @@ class LoraSlotPool:
     def acquire(self, backend_idx: int, adapter_name: str, local_path: Path | str) -> None:
         """Ensure `adapter_name` is mounted on `backend_idx` and increment its inflight refcount."""
         path_str = str(Path(local_path).resolve())
+        failed_victims: set[str] = set()
         while True:
             # Fast path when warm and ready.
             with self._lock:
@@ -765,19 +795,32 @@ class LoraSlotPool:
                     self._hits += 1
                     return
 
-            # If backend is full, pick and evict ONE idle victim without holding key_lock(adapter_name).
+            # If target itself is idle-quarantined, unload it before attempting reload (no spin loop).
+            drain_self = False
             victim_name: str | None = None
             with self._lock:
                 pool = self._slots[backend_idx]
-                if adapter_name not in pool and len(pool) >= self.max_loras[backend_idx]:
-                    victim = next(
-                        (
-                            entry
-                            for entry in pool.values()
-                            if entry.inflight == 0 and not entry.loading and not entry.unloading
-                        ),
-                        None,
-                    )
+                existing = pool.get(adapter_name)
+                if existing is not None and existing.pending_unload:
+                    if existing.inflight > 0 or existing.unloading:
+                        raise PoolBusyError(
+                            f"Adapter {adapter_name!r} is draining on backend {backend_idx}."
+                        )
+                    existing.unloading = True
+                    drain_self = True
+                elif existing is None and len(pool) >= self.max_loras[backend_idx]:
+                    # Prefer healthy idle slots first; fall back to quarantined idle slots not yet failed.
+                    healthy_idle = [
+                        e for e in pool.values()
+                        if e.inflight == 0 and not e.loading and not e.unloading and not e.pending_unload
+                        and e.adapter_name not in failed_victims
+                    ]
+                    quarantined_idle = [
+                        e for e in pool.values()
+                        if e.inflight == 0 and not e.loading and not e.unloading and e.pending_unload
+                        and e.adapter_name not in failed_victims
+                    ]
+                    victim = healthy_idle[0] if healthy_idle else (quarantined_idle[0] if quarantined_idle else None)
                     if victim is None:
                         raise PoolBusyError(
                             f"All {self.max_loras[backend_idx]} LoRA slots on backend {backend_idx} are busy."
@@ -786,12 +829,17 @@ class LoraSlotPool:
                     victim.unloading = True
                     victim_name = victim.adapter_name
 
+            if drain_self:
+                if not self._unload_slot_serialized(backend_idx, adapter_name, is_eviction=False):
+                    raise PoolBusyError(
+                        f"Adapter {adapter_name!r} failed to unload prior to reload on backend {backend_idx}."
+                    )
+                continue
+
             if victim_name is not None:
                 unloaded = self._unload_slot_serialized(backend_idx, victim_name, is_eviction=True)
                 if not unloaded:
-                    raise PoolBusyError(
-                        f"Could not free LoRA slot {victim_name!r} on backend {backend_idx}."
-                    )
+                    failed_victims.add(victim_name)
                 continue
 
             # Acquire per-adapter lock (no second key lock ever held inside -> deadlock-free).
@@ -807,7 +855,6 @@ class LoraSlotPool:
                                 raise PoolBusyError(
                                     f"Adapter {adapter_name!r} is draining on backend {backend_idx}."
                                 )
-                            # Idle quarantined slot: try unloading first in outer loop.
                             need_retry = True
                         elif not existing.loading:
                             pool.move_to_end(adapter_name)
@@ -827,7 +874,6 @@ class LoraSlotPool:
                         should_load = True
 
                 if need_retry:
-                    # Wait briefly if we hit a race with another thread filling the slot.
                     time.sleep(0.01)
                     continue
 
@@ -911,18 +957,19 @@ class LoraSlotPool:
 
 
 def _read_request_body(handler: http.server.BaseHTTPRequestHandler, max_bytes: int = DEFAULT_MAX_REQUEST_BYTES) -> tuple[bytes | None, tuple[int, str] | None]:
-    te = (handler.headers.get("Transfer-Encoding") or "").lower()
-    if "chunked" in te:
-        return None, (501, "Transfer-Encoding: chunked request bodies are not supported.")
-    raw_len = handler.headers.get("Content-Length")
-    if raw_len is None or raw_len.strip() == "":
+    te_vals = handler.headers.get_all("Transfer-Encoding") or []
+    for te in te_vals:
+        if te.strip().lower() not in ("", "identity"):
+            return None, (501, f"Transfer-Encoding {te!r} request bodies are not supported.")
+    cl_vals = handler.headers.get_all("Content-Length") or []
+    if len(cl_vals) > 1:
+        return None, (400, "Duplicate Content-Length headers are not allowed.")
+    raw_len = (cl_vals[0] if cl_vals else "").strip()
+    if not raw_len:
         return b"", None
-    try:
-        length = int(raw_len)
-    except ValueError:
+    if not raw_len.isascii() or not raw_len.isdigit():
         return None, (400, f"Invalid Content-Length header: {raw_len!r}.")
-    if length < 0:
-        return None, (400, f"Negative Content-Length header: {length}.")
+    length = int(raw_len)
     if length > max_bytes:
         return None, (413, f"Request body exceeds limit ({length} > {max_bytes} B).")
     if length == 0:
@@ -931,6 +978,32 @@ def _read_request_body(handler: http.server.BaseHTTPRequestHandler, max_bytes: i
     if len(data) != length:
         return None, (400, f"Truncated request body (expected {length} B, got {len(data)} B).")
     return data, None
+
+
+def _parse_host_header(host_hdr: str) -> str | None:
+    """Strictly parse Host header (including bracketed IPv6 literals) or return None."""
+    raw = host_hdr.strip()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        if raw.count("[") != 1 or raw.count("]") != 1:
+            return None
+        addr_part, rest = raw[1:].split("]", 1)
+        if rest and not re.fullmatch(r":\d+", rest):
+            return None
+        try:
+            ipaddress.IPv6Address(addr_part)
+        except ValueError:
+            return None
+        return addr_part.lower()
+    if "[" in raw or "]" in raw:
+        return None
+    if ":" in raw:
+        host_part, port_part = raw.rsplit(":", 1)
+        if not port_part.isdigit() or not host_part:
+            return None
+        return host_part.lower()
+    return raw.lower()
 
 
 def _make_http_server(
@@ -987,7 +1060,7 @@ class CartridgeProxyServer:
                 f"Refusing to bind admin server to non-loopback host {admin_host!r}; "
                 "pass allow_remote_admin=True only inside an isolated network."
             )
-        if allow_remote_admin and not _is_loopback_host(admin_host) and not admin_token:
+        if allow_remote_admin and not _is_loopback_host(admin_host) and not admin_token.strip():
             raise ValueError(
                 "Binding admin server to a non-loopback host requires a non-empty admin_token."
             )
@@ -997,7 +1070,8 @@ class CartridgeProxyServer:
         self.port = int(port)
         self.admin_host = admin_host
         self.admin_port = int(admin_port)
-        self._admin_token = admin_token
+        self._admin_token = admin_token.strip()
+        self._allow_remote_admin = bool(allow_remote_admin)
         self.reconcile_on_start = reconcile_on_start
 
         self._backends = [
@@ -1097,7 +1171,7 @@ class CartridgeProxyServer:
             }
 
     def _acquire_current_route(self, requested_model: str) -> tuple[int, ResolvedCartridge | None]:
-        """Resolve + acquire, retrying once if a swap commits between resolve and acquire."""
+        """Resolve + acquire, retrying and draining if a swap commits mid-acquire."""
         for _ in range(3):
             resolved = self._get_or_resolve_route(requested_model)
             if resolved is None:
@@ -1106,10 +1180,13 @@ class CartridgeProxyServer:
             self.pool.acquire(backend_idx, resolved.lora_name, resolved.local_path)
             with self._routes_lock:
                 current = self._resolved.get(requested_model)
+                still_ref = any(r.lora_name == resolved.lora_name for r in self._resolved.values())
             if current is not None and current.lora_name == resolved.lora_name:
                 return backend_idx, resolved
-            # Route swapped in flight before we finished acquiring; drop stale ref and retry.
+            # Route swapped in flight before we finished acquiring; drop stale ref and drain if orphaned.
             self.pool.release(backend_idx, resolved.lora_name)
+            if not still_ref:
+                self.pool.mark_drain(resolved.lora_name)
         raise PoolBusyError(f"Route {requested_model!r} is undergoing rapid swaps; retry.")
 
     def _make_proxy_handler(self) -> type[http.server.BaseHTTPRequestHandler]:
@@ -1197,6 +1274,7 @@ class CartridgeProxyServer:
 
                 forward_body = json.dumps(parsed).encode("utf-8")
                 backend_cfg = proxy.config.backends[backend_idx]
+                self.connection.settimeout(backend_cfg.timeout_s)
                 fwd_headers = {
                     "Content-Type": "application/json",
                     "Content-Length": str(len(forward_body)),
@@ -1215,7 +1293,6 @@ class CartridgeProxyServer:
                     resp = conn.getresponse()
                     content_type = resp.getheader("Content-Type", "application/json")
                     if "text/event-stream" in content_type.lower():
-                        self.connection.settimeout(backend_cfg.timeout_s)
                         self.send_response(resp.status)
                         self.send_header("Content-Type", content_type)
                         self.send_header("Cache-Control", "no-cache")
@@ -1229,7 +1306,10 @@ class CartridgeProxyServer:
                             self.wfile.write(chunk)
                             self.wfile.flush()
                     else:
-                        data = resp.read()
+                        data = resp.read(DEFAULT_MAX_REQUEST_BYTES + 1)
+                        if len(data) > DEFAULT_MAX_REQUEST_BYTES:
+                            self._write_json(502, {"error": {"message": "Upstream response exceeded size cap."}})
+                            return
                         self.send_response(resp.status)
                         self.send_header("Content-Type", content_type)
                         self.send_header("Content-Length", str(len(data)))
@@ -1270,14 +1350,11 @@ class CartridgeProxyServer:
                 self.wfile.write(raw)
 
             def _check_admin_guard(self, *, require_json: bool = False) -> bool:
+                is_wildcard_remote = proxy._allow_remote_admin and proxy.admin_host.strip().strip("[]") in ("0.0.0.0", "::")
                 host_hdr = (self.headers.get("Host") or "").strip()
-                if host_hdr:
-                    # Strip optional port while preserving IPv6 brackets.
-                    if host_hdr.startswith("["):
-                        host_only = host_hdr.split("]", 1)[0].lstrip("[").lower()
-                    else:
-                        host_only = host_hdr.rsplit(":", 1)[0].lower()
-                    if host_only not in allowed_hosts:
+                if host_hdr and not is_wildcard_remote:
+                    host_only = _parse_host_header(host_hdr)
+                    if host_only is None or host_only not in allowed_hosts:
                         self._write_json(403, {"error": {"message": "Disallowed Host header."}})
                         return False
                 if self.headers.get("Origin"):

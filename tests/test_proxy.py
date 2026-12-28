@@ -652,9 +652,107 @@ def test_unload_failure_quarantines_slot_instead_of_double_allocating(tmp_path: 
     pool = LoraSlotPool([_FailUnloadBackend()], [1], "base")  # type: ignore[list-item]
     pool.acquire(0, "a1", c1)
     pool.release(0, "a1")
-    with pytest.raises(PoolBusyError, match="Could not free LoRA slot"):
+    with pytest.raises(PoolBusyError, match="LoRA slots on backend 0 are busy"):
         pool.acquire(0, "a2", c2)
     snap = pool.snapshot()
     assert snap["evictions"] == 0
     assert len(snap["backends"][0]["slots"]) == 1
     assert snap["backends"][0]["slots"][0]["pending_unload"] is True
+
+
+def test_quarantined_slot_rollback_does_not_spin_and_skips_to_healthy_victim(tmp_path: Path) -> None:
+    from wsp_evolve.proxy import LoraSlotPool, PoolBusyError
+
+    class _SelectiveUnloadBackend:
+        base_url = "http://mock"
+
+        def __init__(self) -> None:
+            self.unloaded: list[str] = []
+
+        def load_cartridge(self, name: str, path: Path | str) -> None:
+            return None
+
+        def unload_cartridge(self, name: str) -> None:
+            if name == "bad":
+                raise RuntimeError("stuck unload")
+            self.unloaded.append(name)
+
+    c1 = _make_dummy_cartridge(tmp_path / "q1", marker="1")
+    c2 = _make_dummy_cartridge(tmp_path / "q2", marker="2")
+    c3 = _make_dummy_cartridge(tmp_path / "q3", marker="3")
+    bk = _SelectiveUnloadBackend()
+    pool = LoraSlotPool([bk], [2], "base")  # type: ignore[list-item]
+    pool.acquire(0, "bad", c1)
+    pool.release(0, "bad")
+    pool.acquire(0, "good", c2)
+    pool.release(0, "good")
+    # Quarantine "bad" (fails unload).
+    pool.mark_drain("bad")
+    # Reloading idle quarantined "bad" must fail fast (NOT spin forever).
+    with pytest.raises(PoolBusyError, match="failed to unload"):
+        pool.acquire(0, "bad", c1)
+    # Loading "new" must skip quarantined "bad" and evict healthy idle "good"!
+    pool.acquire(0, "new", c3)
+    assert bk.unloaded == ["good"]
+
+
+def test_allowed_local_roots_blocks_relative_recipe_escape(tmp_path: Path) -> None:
+    allowed = tmp_path / "allowed"
+    outside = tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+    esc = outside / "escape.yaml"
+    esc.write_text("schema_version: wsp-recipe/v1\n", encoding="utf-8")
+    resolver = CartridgeResolver(tmp_path / "cache", allowed_local_roots=(allowed,))
+    with pytest.raises(CartridgeSecurityError, match="outside allowed_local_roots"):
+        resolver.resolve(RouteSpec(name="r", recipe=str(esc)))
+
+
+def test_ipv6_host_spoofing_and_duplicate_content_length_rejected(tmp_path: Path) -> None:
+    import http.client
+    import urllib.parse
+
+    from wsp_evolve.proxy import _parse_host_header
+
+    assert _parse_host_header("[::1]:8082") == "::1"
+    assert _parse_host_header("[::1].evil.com") is None
+    assert _parse_host_header("[[::1]]:8082") is None
+
+    resolver = CartridgeResolver(tmp_path / "cache")
+    with _MockVLLM() as backend:
+        cfg = ProxyConfig(
+            base_model="mock-base-1.5b",
+            backends=(BackendConfig(url=backend.url),),
+        )
+        with CartridgeProxyServer(cfg, resolver, port=0, admin_port=0) as proxy:
+            p = urllib.parse.urlsplit(proxy.url)
+            conn = http.client.HTTPConnection(p.hostname, p.port, timeout=5)
+            conn.putrequest("POST", "/v1/chat/completions")
+            conn.putheader("Content-Length", "2")
+            conn.putheader("Content-Length", "2")
+            conn.endheaders()
+            conn.send(b"{}")
+            assert conn.getresponse().status == 400
+            conn.close()
+
+
+def test_relative_https_redirect_allowed_and_cross_host_strips_auth() -> None:
+    import urllib.request
+
+    from wsp_evolve.proxy import _StrictGitHubRedirectHandler
+
+    handler = _StrictGitHubRedirectHandler()
+    req = urllib.request.Request(
+        "https://api.github.com/repos/a/b/releases/latest",
+        headers={"Authorization": "Bearer secret-tok"},
+    )
+    rel = handler.redirect_request(req, None, 302, "Found", {}, "/repos/a/b/releases/1")
+    assert rel is not None
+    assert rel.full_url == "https://api.github.com/repos/a/b/releases/1"
+    assert rel.get_header("Authorization") == "Bearer secret-tok"
+
+    cross = handler.redirect_request(
+        req, None, 302, "Found", {}, "https://objects.githubusercontent.com/asset/file"
+    )
+    assert cross is not None
+    assert cross.get_header("Authorization") is None
