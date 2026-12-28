@@ -22,9 +22,22 @@ import yaml
 
 from wsp_evolve.core import compile_delta
 from wsp_evolve.exporters import get_exporter
+from wsp_evolve.proxy import _hash_cartridge_dir, _safe_slug
 from wsp_evolve.schema import LayerProfileSpec, RecipeSpec
 
 logger = logging.getLogger(__name__)
+
+
+def _try_expected_lora_name(route_name: str, cartridge_dir: Path | None) -> str | None:
+    if cartridge_dir is None or not cartridge_dir.is_dir():
+        return None
+    if not ((cartridge_dir / "adapter_model.safetensors").is_file() and (cartridge_dir / "adapter_config.json").is_file()):
+        return None
+    try:
+        digest = _hash_cartridge_dir(cartridge_dir)
+        return f"{_safe_slug(route_name)}-{digest[:8]}"
+    except OSError:
+        return None
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> Path:
@@ -764,6 +777,7 @@ class LiveRecipeSteward:
         bases_dir: Path | str | None = None,
         work_dir: Path | str | None = None,
         current_cartridge_path: Path | str | None = None,
+        current_lora_name: str | None = None,
         admin_token: str = "",
         board_client: BoardAlertClient | None = None,
         mutation_bounds: MutationBounds | None = None,
@@ -791,7 +805,10 @@ class LiveRecipeSteward:
         self.version = 1
         self.suspended = False
         self.suspension_reason = ""
-        self._current_lora_name: str | None = None
+        explicit_lora = current_lora_name.strip() if isinstance(current_lora_name, str) else ""
+        self._current_lora_name: str | None = (
+            explicit_lora or _try_expected_lora_name(self.route_name, self.current_cartridge_path)
+        )
         self._step_seq = 0
         self._lock = threading.Lock()
 
@@ -806,12 +823,13 @@ class LiveRecipeSteward:
         verified = Path(cartridge_path)
         if not verified.is_dir():
             raise ValueError(f"Verified baseline cartridge path does not exist: {verified}")
+        explicit_lora = lora_name.strip() if isinstance(lora_name, str) else ""
         with self._lock:
             self.current_cartridge_path = verified
             if recipe is not None:
                 self.current_recipe = recipe
-            if lora_name is not None:
-                self._current_lora_name = lora_name.strip() or None
+            # Always update path and identity together so a previous adapter name never goes stale.
+            self._current_lora_name = explicit_lora or _try_expected_lora_name(self.route_name, verified)
             self.suspended = False
             self.suspension_reason = ""
 
@@ -887,6 +905,7 @@ class LiveRecipeSteward:
         expected_route: str,
         allow_unchanged: bool = False,
         expected_lora_name: str | None = None,
+        require_lora_name: bool = True,
     ) -> dict[str, Any]:
         if not isinstance(res, dict):
             raise RuntimeError(f"Swap returned non-object response: {type(res).__name__}")
@@ -901,12 +920,19 @@ class LiveRecipeSteward:
         if not isinstance(swapped, bool):
             raise RuntimeError(f"Swap must return boolean 'swapped', got {type(swapped).__name__}")
         if swapped is True:
+            new_lora = res.get("new_lora")
+            if require_lora_name and (not isinstance(new_lora, str) or not new_lora.strip()):
+                raise RuntimeError("Swap acknowledgment missing required 'new_lora' identity.")
+            if expected_lora_name is not None and new_lora != expected_lora_name:
+                raise RuntimeError(
+                    f"Swap new_lora mismatch: expected {expected_lora_name!r}, got {new_lora!r}"
+                )
             return res
         if allow_unchanged and res.get("reason") == "unchanged":
+            if not expected_lora_name:
+                raise RuntimeError("Cannot validate unchanged rollback without a known baseline lora_name.")
             lora_name = res.get("lora_name")
-            if not isinstance(lora_name, str) or not lora_name.strip():
-                raise RuntimeError("Unchanged rollback acknowledgment missing 'lora_name'.")
-            if expected_lora_name is not None and lora_name != expected_lora_name:
+            if not isinstance(lora_name, str) or lora_name != expected_lora_name:
                 raise RuntimeError(
                     f"Unchanged rollback lora_name mismatch: expected {expected_lora_name!r}, got {lora_name!r}"
                 )
@@ -947,6 +973,9 @@ class LiveRecipeSteward:
         )
 
     def _attempt_rollback(self, prev_path: Path) -> bool:
+        if not self._current_lora_name:
+            logger.error("Rollback failed for route %r: unknown baseline lora_name.", self.route_name)
+            return False
         try:
             rb_res = self._do_swap(self.route_name, prev_path)
             self._validate_swap_response(
@@ -954,6 +983,7 @@ class LiveRecipeSteward:
                 expected_route=self.route_name,
                 allow_unchanged=True,
                 expected_lora_name=self._current_lora_name,
+                require_lora_name=True,
             )
             return True
         except Exception as exc:  # noqa: BLE001
@@ -1115,12 +1145,15 @@ class LiveRecipeSteward:
                 )
 
             swap_res: dict[str, Any] | None = None
+            cand_expected_lora = _try_expected_lora_name(self.route_name, compiled_dir)
             try:
                 raw_swap_res = self._do_swap(self.route_name, compiled_dir)
                 swap_res = self._validate_swap_response(
                     raw_swap_res,
                     expected_route=self.route_name,
                     allow_unchanged=False,
+                    expected_lora_name=cand_expected_lora,
+                    require_lora_name=True,
                 )
             except Exception as exc:  # noqa: BLE001
                 rollback_ok = self._attempt_rollback(prev_path)
@@ -1208,9 +1241,7 @@ class LiveRecipeSteward:
 
             self.current_recipe = candidate_recipe
             self.current_cartridge_path = compiled_dir
-            new_lora = swap_res.get("new_lora") or swap_res.get("lora_name")
-            if isinstance(new_lora, str) and new_lora.strip():
-                self._current_lora_name = new_lora.strip()
+            self._current_lora_name = str(swap_res["new_lora"]).strip()
             self.version += 1
             report_path = self._persist_report(
                 "accepted",

@@ -33,6 +33,8 @@ from wsp_evolve.proxy import (
     CartridgeResolver,
     ProxyConfig,
     RouteSpec,
+    _hash_cartridge_dir,
+    _safe_slug,
 )
 from wsp_evolve.schema import BaseModelSpec, DonorSpec, LayerProfileSpec, RecipeSpec
 from wsp_evolve.telemetry import (
@@ -59,6 +61,10 @@ def _make_dummy_cartridge(directory: Path, marker: str = "v1") -> Path:
         encoding="utf-8",
     )
     return directory
+
+
+def _expected_lora(route: str, path: Path) -> str:
+    return f"{_safe_slug(route)}-{_hash_cartridge_dir(path)[:8]}"
 
 
 def _make_sample_recipe(slug: str = "test/demo-r4") -> RecipeSpec:
@@ -764,7 +770,7 @@ def test_live_steward_accept_reject_and_rollback(tmp_path: Path) -> None:
 
     def _swap_stub(route: str, path: Path) -> dict[str, Any]:
         swaps.append((route, path))
-        return {"swapped": True, "route": route, "path": str(path)}
+        return {"swapped": True, "route": route, "new_lora": _expected_lora(route, path)}
 
     # 1) Reject: canary does not beat baseline -> NO swap, JSON report persisted.
     steward = LiveRecipeSteward(
@@ -810,7 +816,7 @@ def test_live_steward_accept_reject_and_rollback(tmp_path: Path) -> None:
         swaps.append((route, path))
         if calls["n"] == 1:
             raise RuntimeError("proxy unavailable")
-        return {"swapped": True, "route": route, "path": str(path)}
+        return {"swapped": True, "route": route, "new_lora": _expected_lora(route, path)}
 
     steward.swap_fn = _flaky_swap
     steward.smoke_fn = None
@@ -831,7 +837,7 @@ def test_canary_fail_closed_and_missing_baseline(tmp_path: Path) -> None:
 
     def _swap_stub(route: str, path: Path) -> dict[str, Any]:
         swaps.append((route, path))
-        return {"swapped": True, "route": route}
+        return {"swapped": True, "route": route, "new_lora": _expected_lora(route, path)}
 
     # Absent baseline blocks promotion without calling swap.
     no_base = LiveRecipeSteward(
@@ -897,7 +903,7 @@ def test_rollback_failure_suspends_and_negative_swap_ack(tmp_path: Path) -> None
         swaps.append(path)
         if neg_calls["n"] == 1:
             return {"swapped": False, "route": route, "error": "backend rejected"}
-        return {"swapped": True, "route": route}
+        return {"swapped": True, "route": route, "new_lora": _expected_lora(route, path)}
 
     steward = LiveRecipeSteward(
         base_recipe=base,
@@ -920,16 +926,18 @@ def test_rollback_failure_suspends_and_negative_swap_ack(tmp_path: Path) -> None
         {},
         {"swapped": "false", "route": "coder"},
         {"swapped": True, "route": "coder", "ok": 0},
-        {"swapped": True, "route": "other-route"},
+        {"swapped": True, "route": "other-route", "new_lora": "coder-x"},
+        {"swapped": True, "route": "coder"},  # missing new_lora
+        {"swapped": True, "route": "coder", "new_lora": "coder-wrong"},  # mismatched new_lora
     ]
     for bad_ack in bad_acks:
         seq = {"n": 0}
 
-        def _bad_then_ok(route: str, _path: Path, _ack: Any = bad_ack, _s: dict[str, int] = seq) -> dict[str, Any]:
+        def _bad_then_ok(route: str, path: Path, _ack: Any = bad_ack, _s: dict[str, int] = seq) -> dict[str, Any]:
             _s["n"] += 1
             if _s["n"] == 1:
                 return _ack
-            return {"swapped": True, "route": route}
+            return {"swapped": True, "route": route, "new_lora": _expected_lora(route, path)}
 
         steward.swap_fn = _bad_then_ok
         dec = steward.step({"metrics": ["score_delta"]})
@@ -937,16 +945,44 @@ def test_rollback_failure_suspends_and_negative_swap_ack(tmp_path: Path) -> None
         assert dec.rollback_ok is True
         assert steward.suspended is False
 
+    # Cold-start rollback with unknown baseline identity fails closed and suspends.
+    unknown_dir = tmp_path / "unknown_empty_dir"
+    unknown_dir.mkdir()
+    cold_steward = LiveRecipeSteward(
+        base_recipe=base,
+        proxy_admin_url="http://127.0.0.1:8082",
+        route_name="coder",
+        report_dir=tmp_path / "reports_cold",
+        current_cartridge_path=unknown_dir,
+        compile_fn=_compile_stub,
+        swap_fn=lambda rt, p: (
+            {"swapped": False, "reason": "unchanged", "route": rt, "lora_name": "arbitrary-lora"}
+            if p == unknown_dir
+            else {"swapped": True, "route": rt, "new_lora": _expected_lora(rt, p)}
+        ),
+        smoke_fn=lambda _rt: False,
+        canary_fn=lambda _b, _c, _p: CanaryResult(baseline_score=0.5, candidate_score=0.8, guardrails_passed=True),
+    )
+    d_cold = cold_steward.step({"metrics": ["truncation_rate"]})
+    assert d_cold.decision == "rollback_failed"
+    assert d_cold.rollback_ok is False
+    assert cold_steward.suspended is True
+
+    # Reconciling to a different path without explicit lora_name updates identity (never stays stale).
+    v1_alt = _make_dummy_cartridge(tmp_path / "v1_alt", marker="alt")
+    v1_alt_lora = _expected_lora("coder", v1_alt)
+    steward.reconcile(cartridge_path=v1_alt)
+    assert steward._current_lora_name == v1_alt_lora
+
     # Idempotent rollback matching real wsp proxy response schema does NOT suspend steward.
-    steward.reconcile(cartridge_path=v1_dir, lora_name="coder-v1")
     idem_calls = {"n": 0}
 
     def _idem_rb(route: str, path: Path) -> dict[str, Any]:
         idem_calls["n"] += 1
         if idem_calls["n"] == 1:
-            return {"swapped": True, "route": route, "new_lora": "coder-v2"}
-        assert path == v1_dir
-        return {"swapped": False, "reason": "unchanged", "route": route, "lora_name": "coder-v1"}
+            return {"swapped": True, "route": route, "new_lora": _expected_lora(route, path)}
+        assert path == v1_alt
+        return {"swapped": False, "reason": "unchanged", "route": route, "lora_name": v1_alt_lora}
 
     steward.swap_fn = _idem_rb
     steward.smoke_fn = lambda _rt: False
@@ -956,23 +992,27 @@ def test_rollback_failure_suspends_and_negative_swap_ack(tmp_path: Path) -> None
     assert steward.suspended is False
 
     # Unchanged rollback reporting the WRONG baseline lora_name fails rollback and suspends.
-    steward.swap_fn = lambda rt, _p: (
-        {"swapped": True, "route": rt, "new_lora": "coder-v2"}
-        if idem_calls.setdefault("m", 0) == 0 and not idem_calls.__setitem__("m", 1)
-        else {"swapped": False, "reason": "unchanged", "route": rt, "lora_name": "coder-wrong"}
-    )
+    wrong_calls = {"n": 0}
+
+    def _wrong_rb(rt: str, p: Path) -> dict[str, Any]:
+        wrong_calls["n"] += 1
+        if wrong_calls["n"] == 1:
+            return {"swapped": True, "route": rt, "new_lora": _expected_lora(rt, p)}
+        return {"swapped": False, "reason": "unchanged", "route": rt, "lora_name": "coder-wrong"}
+
+    steward.swap_fn = _wrong_rb
     d_wrong_rb = steward.step({"metrics": ["truncation_rate"]})
     assert d_wrong_rb.decision == "rollback_failed"
     assert d_wrong_rb.rollback_ok is False
     assert steward.suspended is True
 
     # Reset for next assertion: failed smoke + failed rollback exception -> rollback_failed & suspended.
-    steward.reconcile(cartridge_path=v1_dir, lora_name="coder-v1")
+    steward.reconcile(cartridge_path=v1_dir)
 
     def _smoke_then_fail_rb(route: str, path: Path) -> dict[str, Any]:
         if path == v1_dir:
             raise RuntimeError("rollback unreachable")
-        return {"swapped": True, "route": route}
+        return {"swapped": True, "route": route, "new_lora": _expected_lora(route, path)}
 
     steward.swap_fn = _smoke_then_fail_rb
     steward.smoke_fn = lambda _rt: False
@@ -986,9 +1026,9 @@ def test_rollback_failure_suspends_and_negative_swap_ack(tmp_path: Path) -> None
     assert d_susp.decision == "suspended"
 
     # Reconcile clears suspension and allows promotion again.
-    steward.reconcile(cartridge_path=v1_dir, lora_name="coder-v1")
+    steward.reconcile(cartridge_path=v1_dir)
     assert steward.suspended is False
-    steward.swap_fn = lambda rt, _p: {"swapped": True, "route": rt, "new_lora": "coder-v2"}
+    steward.swap_fn = lambda rt, p: {"swapped": True, "route": rt, "new_lora": _expected_lora(rt, p)}
     steward.smoke_fn = lambda _rt: True
     d_ok = steward.step({"metrics": ["score_delta"]})
     assert d_ok.decision == "accepted"
@@ -1022,7 +1062,7 @@ def test_live_steward_http_proposer_and_watcher_tail(tmp_path: Path) -> None:
             proposer_url=f"{llm.base_url}/v1",
             proposer_model="local-proposer",
             compile_fn=lambda r, d: _make_dummy_cartridge(d, marker=str(r.donors[0].weight)),
-            swap_fn=lambda rt, p: (swaps.append(p), {"swapped": True, "route": rt})[1],
+            swap_fn=lambda rt, p: (swaps.append(p), {"swapped": True, "route": rt, "new_lora": _expected_lora(rt, p)})[1],
             canary_fn=lambda _b, cand, _p: CanaryResult(
                 baseline_score=0.5,
                 candidate_score=0.6,
@@ -1082,7 +1122,7 @@ def test_watcher_route_isolation_and_stationary_false_positives(tmp_path: Path) 
         report_dir=tmp_path / "reports_b",
         current_cartridge_path=v1_dir,
         compile_fn=lambda r, d: _make_dummy_cartridge(d, marker=str(r.donors[0].weight)),
-        swap_fn=lambda rt, p: (swaps_b.append(p), {"swapped": True, "route": rt})[1],
+        swap_fn=lambda rt, p: (swaps_b.append(p), {"swapped": True, "route": rt, "new_lora": _expected_lora(rt, p)})[1],
         canary_fn=lambda _b, _c, _p: CanaryResult(baseline_score=0.5, candidate_score=0.8, guardrails_passed=True),
     )
     watcher_b = TelemetryWatcher(
