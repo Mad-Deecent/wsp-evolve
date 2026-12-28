@@ -213,7 +213,7 @@ class TestCoreAndExporters(unittest.TestCase):
                 ("bf16", 30, 32, 2e-3, root / "cartridge_bf16.gguf"),
             ]
             for dt_name, exp_ggml_type, exp_file_type, atol, out_target in cases:
-                gguf_path = get_exporter("gguf").export(delta, out_target, lora_dtype=dt_name)
+                gguf_path = get_exporter("gguf").export(delta, out_target, lora_dtype=dt_name, base_dir=base_dir)
                 self.assertTrue(gguf_path.exists())
                 if out_target.suffix == ".gguf":
                     self.assertEqual(gguf_path, out_target)
@@ -284,9 +284,14 @@ class TestCoreAndExporters(unittest.TestCase):
                 metadata={},
             )
 
-            # Must refuse llama with q_proj/k_proj when head counts are missing
+            # Must refuse llama with q_proj/k_proj when base_dir/arch_name is omitted (ambiguous)
+            # or when arch_name='llama' is given without head counts.
             with self.assertRaises(ValueError):
                 get_exporter("gguf").export(llama_delta, root / "no_heads.gguf", lora_dtype="fp32")
+            with self.assertRaises(ValueError):
+                get_exporter("gguf").export(
+                    llama_delta, root / "no_heads_explicit.gguf", lora_dtype="fp32", arch_name="llama"
+                )
 
             llama_base = root / "llama_base"
             llama_base.mkdir()
@@ -420,6 +425,66 @@ class TestCoreAndExporters(unittest.TestCase):
                 qwen2_generic, root / "qwen2.gguf", lora_dtype="fp16", base_dir=qwen2_base
             )
             self.assertEqual(read_gguf_metadata(qwen2_out)["kv"]["general.architecture"], "qwen2")
+
+    def test_gguf_exporter_ambiguous_and_contradictory_arch_guards(self):
+        from wsp_evolve.arch import QWEN2_SPEC
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            g = torch.Generator().manual_seed(77)
+            factors = {
+                "model.layers.0.mlp.down_proj.weight": (
+                    torch.randn((32, 2), generator=g),
+                    torch.randn((2, 48), generator=g),
+                ),
+            }
+            qwen_family_delta = CompiledDelta(
+                name="ambig-qwen",
+                arch=QWEN2_SPEC,
+                base_config_sha256="",
+                lora_dtype="fp16",
+                effective_rank=2,
+                factors=factors,
+                per_tensor_norms={},
+                metadata={},
+            )
+
+            # Missing base_dir/config.json without explicit arch_name must raise (no silent qwen2 fallback).
+            with self.assertRaises(ValueError):
+                get_exporter("gguf").export(qwen_family_delta, root / "missing_cfg.gguf", lora_dtype="fp16")
+
+            # Unrecognized model_type in config.json without explicit arch_name must raise.
+            unrec_dir = root / "unrec"
+            unrec_dir.mkdir()
+            (unrec_dir / "config.json").write_text(json.dumps({"model_type": "qwen2_moe"}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                get_exporter("gguf").export(
+                    qwen_family_delta, root / "unrec.gguf", lora_dtype="fp16", base_dir=unrec_dir
+                )
+
+            # Contradictory explicit arch_name vs known config.json model_type must raise by default.
+            qwen3_dir = root / "qwen3"
+            qwen3_dir.mkdir()
+            (qwen3_dir / "config.json").write_text(json.dumps({"model_type": "qwen3"}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                get_exporter("gguf").export(
+                    qwen_family_delta,
+                    root / "contradict.gguf",
+                    lora_dtype="fp16",
+                    base_dir=qwen3_dir,
+                    arch_name="qwen2",
+                )
+
+            # Explicit override succeeds only when allow_arch_override=True.
+            overridden = get_exporter("gguf").export(
+                qwen_family_delta,
+                root / "override.gguf",
+                lora_dtype="fp16",
+                base_dir=qwen3_dir,
+                arch_name="qwen2",
+                allow_arch_override=True,
+            )
+            self.assertEqual(read_gguf_metadata(overridden)["kv"]["general.architecture"], "qwen2")
 
 
 if __name__ == "__main__":
