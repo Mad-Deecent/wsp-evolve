@@ -89,6 +89,7 @@ class BackendConfig:
     api_key: str = ""
     max_loras: int = 8
     timeout_s: float = 180.0
+    remote_hf_passthrough: bool = False
 
     def __post_init__(self) -> None:
         _validate_http_url(self.url)
@@ -96,6 +97,10 @@ class BackendConfig:
             raise ValueError(f"max_loras must be >= 1, got {self.max_loras}.")
         if not (self.timeout_s > 0 and math.isfinite(self.timeout_s)):
             raise ValueError(f"timeout_s must be finite and > 0, got {self.timeout_s}.")
+        if not isinstance(self.remote_hf_passthrough, bool):
+            raise ValueError(
+                f"remote_hf_passthrough must be a bool, got {type(self.remote_hf_passthrough).__name__}."
+            )
 
 
 @dataclass(frozen=True)
@@ -126,15 +131,36 @@ class ProxyConfig:
     routes: dict[str, RouteSpec] = field(default_factory=dict)
     max_loras_per_backend: int = 8
 
+    def __post_init__(self) -> None:
+        seen_modes: dict[tuple[str, str, int, str], bool] = {}
+        for bk in self.backends:
+            key = _normalize_backend_key(bk.url)
+            prev = seen_modes.get(key)
+            if prev is not None and prev != bk.remote_hf_passthrough:
+                raise ValueError(
+                    f"Backend URL {bk.url!r} cannot be configured with conflicting "
+                    "remote_hf_passthrough modes."
+                )
+            seen_modes[key] = bk.remote_hf_passthrough
+
 
 @dataclass(frozen=True)
 class ResolvedCartridge:
-    """Verified local PEFT adapter directory ready for `/v1/load_lora_adapter`."""
+    """Verified local PEFT adapter directory or remote HF repo ID ready for `/v1/load_lora_adapter`."""
 
     route_name: str
     lora_name: str
     local_path: Path
     content_hash: str
+    remote_ref: str = ""
+
+    @property
+    def is_remote_hf(self) -> bool:
+        return bool(self.remote_ref)
+
+    @property
+    def adapter_ref(self) -> str:
+        return self.remote_ref if self.remote_ref else str(self.local_path)
 
 
 def _safe_slug(value: str, max_len: int = 48) -> str:
@@ -247,10 +273,78 @@ def _validate_http_url(url: str) -> str:
     return url.strip().rstrip("/")
 
 
+def _normalize_backend_key(url: str) -> tuple[str, str, int, str]:
+    parsed = urllib.parse.urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = parsed.path.rstrip("/")
+    return (scheme, host, port, path)
+
+
 def _validate_gh_segment(label: str, value: str) -> str:
     if not value or value in (".", "..") or not _GH_SEG_RE.fullmatch(value):
         raise CartridgeSecurityError(f"Invalid GitHub {label} segment {value!r}.")
     return value
+
+
+def _is_hf_uri(uri: str) -> bool:
+    if "://" not in uri:
+        return False
+    return uri.split("://", 1)[0].lower() in ("hf", "huggingface")
+
+
+def _parse_hf_passthrough_repo_id(uri: str) -> str:
+    """Validate and extract a bare `owner/repo` ID from `hf://<owner>/<repo>` for remote passthrough."""
+    if not uri or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in uri):
+        raise CartridgeSecurityError(f"Invalid hf:// URI {uri!r}: contains whitespace or control chars.")
+    if "://" not in uri:
+        raise CartridgeSecurityError(f"Unsupported cartridge URI {uri!r}; expected hf://<owner>/<repo>.")
+    scheme, rest = uri.split("://", 1)
+    if scheme.lower() not in ("hf", "huggingface"):
+        raise CartridgeSecurityError(
+            f"Unsupported URI scheme {scheme!r} for remote_hf_passthrough; expected hf://<owner>/<repo>."
+        )
+    if "?" in rest or "#" in rest or "\\" in rest:
+        raise CartridgeSecurityError(f"Invalid characters in hf:// URI {uri!r}.")
+    if "@" in rest:
+        raise CartridgeSecurityError(
+            f"remote_hf_passthrough does not support @revision in hf:// URI {uri!r}; "
+            "use bare hf://<owner>/<repo>."
+        )
+    parts = rest.split("/")
+    if len(parts) != 2:
+        raise CartridgeSecurityError(
+            f"Invalid hf:// repo ID {uri!r}; expected exact hf://<owner>/<repo>."
+        )
+    owner = _validate_gh_segment("HF owner", parts[0])
+    name = _validate_gh_segment("HF repo", parts[1])
+    if ".." in owner or ".." in name:
+        raise CartridgeSecurityError(f"Path traversal forbidden in hf:// repo ID {uri!r}.")
+    return f"{owner}/{name}"
+
+
+def _resolve_remote_hf_route(spec: RouteSpec) -> ResolvedCartridge:
+    """Build a deterministic `ResolvedCartridge` that passes a bare HF repo ID to a remote vLLM.
+
+    Note: `content_hash` hashes the normalized repo reference (`hf-passthrough:<owner>/<repo>`),
+    NOT immutable adapter weights. Same-URI swaps therefore report `unchanged` and do not refresh
+    modified upstream weights.
+    """
+    repo_id = _parse_hf_passthrough_repo_id(spec.uri)
+    digest = hashlib.sha256(f"hf-passthrough:{repo_id}".encode("utf-8")).hexdigest()
+    lora_name = f"{_safe_slug(spec.name)}-{digest[:8]}"
+    return ResolvedCartridge(
+        route_name=spec.name,
+        lora_name=lora_name,
+        local_path=Path(""),
+        content_hash=digest,
+        remote_ref=repo_id,
+    )
+
+
+def _normalize_slot_path(path: Path | str, *, is_remote_hf: bool) -> str:
+    return str(path) if is_remote_hf else str(Path(path).resolve())
 
 
 class _RefCountedLockMap:
@@ -358,8 +452,19 @@ def load_proxy_config(config_path: Path | str) -> ProxyConfig:
                 raise ValueError(f"Backend {url} max_loras must be an integer >= 1, not bool.")
             max_loras = int(raw_max)
             timeout_s = float(entry.get("timeout_s", 180.0))
+            raw_passthrough = entry.get("remote_hf_passthrough", False)
+            if not isinstance(raw_passthrough, bool):
+                raise ValueError(
+                    f"Backend {url} remote_hf_passthrough must be a bool, got {type(raw_passthrough).__name__}."
+                )
             backends.append(
-                BackendConfig(url=url, api_key=api_key, max_loras=max_loras, timeout_s=timeout_s)
+                BackendConfig(
+                    url=url,
+                    api_key=api_key,
+                    max_loras=max_loras,
+                    timeout_s=timeout_s,
+                    remote_hf_passthrough=raw_passthrough,
+                )
             )
         else:
             raise ValueError(f"Invalid backend entry in {p}: {entry!r}")
@@ -377,7 +482,12 @@ def load_proxy_config(config_path: Path | str) -> ProxyConfig:
             raise ValueError(f"Route {rname!r} must be a mapping in {p}.")
         local_path = str(spec.get("path") or "").strip()
         recipe = str(spec.get("recipe") or "").strip()
-        uri = str(spec.get("uri") or "").strip()
+        raw_uri = spec.get("uri")
+        uri = "" if raw_uri is None else str(raw_uri)
+        if not uri.strip():
+            uri = ""
+        elif not _is_hf_uri(uri.lstrip()):
+            uri = uri.strip()
         if local_path:
             lp = Path(local_path)
             if not lp.is_absolute():
@@ -879,12 +989,26 @@ class _SlotEntry:
 class LoraSlotPool:
     """Thread-safe per-backend LRU LoRA slot manager with serialized load/unload & ref-counting."""
 
-    def __init__(self, backends: list[VLLMHotSwapBackend], max_loras: list[int], base_model: str) -> None:
+    def __init__(
+        self,
+        backends: list[VLLMHotSwapBackend],
+        max_loras: list[int],
+        base_model: str,
+        *,
+        remote_hf_passthrough: list[bool] | None = None,
+    ) -> None:
         if len(backends) != len(max_loras):
             raise ValueError("backends and max_loras must have the same length.")
+        if remote_hf_passthrough is not None and len(remote_hf_passthrough) != len(backends):
+            raise ValueError("backends and remote_hf_passthrough must have the same length.")
         self.backends = backends
         self.max_loras = [max(1, int(m)) for m in max_loras]
         self.base_model = base_model
+        self._remote_hf_passthrough = (
+            [bool(v) for v in remote_hf_passthrough]
+            if remote_hf_passthrough is not None
+            else [False] * len(backends)
+        )
         self._lock = threading.Lock()
         self._key_locks = _RefCountedLockMap()
         self._slots: list[OrderedDict[str, _SlotEntry]] = [OrderedDict() for _ in backends]
@@ -965,18 +1089,32 @@ class LoraSlotPool:
                     break
                 pool[mid] = _SlotEntry(adapter_name=mid, local_path="", pending_unload=True)
 
-    def pick_backend(self, adapter_name: str | None, local_path: Path | str | None = None) -> int:
+    def pick_backend(
+        self,
+        adapter_name: str | None,
+        local_path: Path | str | None = None,
+        *,
+        is_remote_hf: bool = False,
+        allowed_indices: list[int] | None = None,
+    ) -> int:
         """Prefer a replica where `adapter_name` (with matching `local_path`) is warm; else least-loaded."""
-        path_str = str(Path(local_path).resolve()) if local_path is not None else None
+        path_str = (
+            _normalize_slot_path(local_path, is_remote_hf=is_remote_hf)
+            if local_path is not None
+            else None
+        )
+        candidates = list(range(len(self._slots))) if allowed_indices is None else list(allowed_indices)
+        if not candidates:
+            raise CartridgeSecurityError("No eligible backend replica available for route.")
         with self._lock:
             if adapter_name:
                 warm = [
                     idx
-                    for idx, pool in enumerate(self._slots)
-                    if adapter_name in pool
-                    and not pool[adapter_name].pending_unload
-                    and not pool[adapter_name].unloading
-                    and (path_str is None or pool[adapter_name].local_path == path_str)
+                    for idx in candidates
+                    if adapter_name in self._slots[idx]
+                    and not self._slots[idx][adapter_name].pending_unload
+                    and not self._slots[idx][adapter_name].unloading
+                    and (path_str is None or self._slots[idx][adapter_name].local_path == path_str)
                 ]
                 if warm:
                     return min(
@@ -984,7 +1122,7 @@ class LoraSlotPool:
                         key=lambda i: (sum(s.inflight for s in self._slots[i].values()), len(self._slots[i]), i),
                     )
             return min(
-                range(len(self._slots)),
+                candidates,
                 key=lambda i: (sum(s.inflight for s in self._slots[i].values()), len(self._slots[i]), i),
             )
 
@@ -1028,9 +1166,22 @@ class LoraSlotPool:
                     return True
                 return False
 
-    def acquire(self, backend_idx: int, adapter_name: str, local_path: Path | str) -> None:
+    def acquire(
+        self,
+        backend_idx: int,
+        adapter_name: str,
+        local_path: Path | str,
+        *,
+        is_remote_hf: bool = False,
+    ) -> None:
         """Ensure `adapter_name` is mounted on `backend_idx` and increment its inflight refcount."""
-        path_str = str(Path(local_path).resolve())
+        if self._remote_hf_passthrough[backend_idx] != is_remote_hf:
+            mode = "remote_hf_passthrough" if self._remote_hf_passthrough[backend_idx] else "local-path"
+            raise CartridgeSecurityError(
+                f"Backend {backend_idx} ({mode}) cannot load adapter {adapter_name!r} "
+                f"with is_remote_hf={is_remote_hf}."
+            )
+        path_str = _normalize_slot_path(local_path, is_remote_hf=is_remote_hf)
         failed_victims: set[str] = set()
         while True:
             # Fast path when warm, ready, and matching exact local_path.
@@ -1145,7 +1296,12 @@ class LoraSlotPool:
 
                 if should_load:
                     try:
-                        self.backends[backend_idx].load_cartridge(adapter_name, path_str)
+                        if is_remote_hf:
+                            self.backends[backend_idx].load_cartridge(
+                                adapter_name, path_str, is_remote_hf=True
+                            )
+                        else:
+                            self.backends[backend_idx].load_cartridge(adapter_name, path_str)
                     except Exception as exc:
                         ambiguous = _is_ambiguous_backend_error(exc)
                         models = self._safe_list_models(backend_idx)
@@ -1177,6 +1333,21 @@ class LoraSlotPool:
                             self._slots[backend_idx].move_to_end(adapter_name)
                         self._misses += 1
                     return
+
+    def acquire_if_loaded(self, backend_idx: int, adapter_name: str) -> bool:
+        """Increment inflight on `adapter_name` if it is currently healthy and loaded on `backend_idx`."""
+        with self._lock:
+            entry = self._slots[backend_idx].get(adapter_name)
+            if (
+                entry is None
+                or entry.loading
+                or entry.pending_unload
+                or entry.unloading
+            ):
+                return False
+            entry.inflight += 1
+            entry.last_used = time.monotonic()
+            return True
 
     def release(self, backend_idx: int, adapter_name: str) -> None:
         """Decrement inflight refcount and unload if marked pending_unload with 0 remaining."""
@@ -1409,8 +1580,17 @@ class CartridgeProxyServer:
             for b in config.backends
         ]
         self.pool = LoraSlotPool(
-            self._backends, [b.max_loras for b in config.backends], config.base_model
+            self._backends,
+            [b.max_loras for b in config.backends],
+            config.base_model,
+            remote_hf_passthrough=[b.remote_hf_passthrough for b in config.backends],
         )
+        self._remote_backend_indices = [
+            idx for idx, b in enumerate(config.backends) if b.remote_hf_passthrough
+        ]
+        self._local_backend_indices = [
+            idx for idx, b in enumerate(config.backends) if not b.remote_hf_passthrough
+        ]
         self._routes_lock = threading.Lock()
         self._swap_lock = threading.Lock()
         self._route_specs: dict[str, RouteSpec] = dict(config.routes)
@@ -1439,6 +1619,29 @@ class CartridgeProxyServer:
         with self._routes_lock:
             return self._swaps
 
+    def _resolve_for_backends(
+        self,
+        spec: RouteSpec,
+        *,
+        force_refresh: bool = False,
+        commit_pointer: bool = True,
+    ) -> ResolvedCartridge:
+        """Resolve `spec`, routing `hf://` to passthrough backends without local download when enabled."""
+        if self._remote_backend_indices:
+            if spec.uri and _is_hf_uri(spec.uri.lstrip()):
+                return _resolve_remote_hf_route(spec)
+            if not self._local_backend_indices:
+                raise CartridgeSecurityError(
+                    f"Route {spec.name!r} uses a non-HF source, but all configured backends have "
+                    "remote_hf_passthrough=True; refusing to send local paths to remote backends."
+                )
+        return self.resolver.resolve(spec, force_refresh=force_refresh, commit_pointer=commit_pointer)
+
+    def _eligible_backends(self, resolved: ResolvedCartridge) -> list[int]:
+        if resolved.is_remote_hf:
+            return self._remote_backend_indices
+        return self._local_backend_indices
+
     def _get_or_resolve_route(self, route_name: str) -> ResolvedCartridge | None:
         with self._routes_lock:
             resolved = self._resolved.get(route_name)
@@ -1447,12 +1650,12 @@ class CartridgeProxyServer:
             spec = self._route_specs.get(route_name)
         if spec is None:
             return None
-        resolved = self.resolver.resolve(spec, commit_pointer=False)
+        resolved = self._resolve_for_backends(spec, commit_pointer=False)
         with self._routes_lock:
             current = self._resolved.get(route_name)
             if current is not None:
                 return current
-            if spec.uri:
+            if spec.uri and not resolved.is_remote_hf:
                 self.resolver.commit_uri_pointer(spec, resolved)
             self._resolved[route_name] = resolved
             return resolved
@@ -1460,11 +1663,13 @@ class CartridgeProxyServer:
     def swap_route(self, route_name: str, spec: RouteSpec) -> dict[str, Any]:
         """Serialize swaps: pre-load `v2`, commit restart pointer, switch `route_name`, and drain `v1`."""
         with self._swap_lock:
-            new_res = self.resolver.resolve(spec, force_refresh=bool(spec.uri), commit_pointer=False)
+            new_res = self._resolve_for_backends(
+                spec, force_refresh=bool(spec.uri), commit_pointer=False
+            )
             with self._routes_lock:
                 old_res = self._resolved.get(route_name)
                 if old_res is not None and old_res.lora_name == new_res.lora_name:
-                    if spec.uri:
+                    if spec.uri and not new_res.is_remote_hf:
                         self.resolver.commit_uri_pointer(spec, new_res)
                     self._route_specs[route_name] = spec
                     return {
@@ -1474,28 +1679,89 @@ class CartridgeProxyServer:
                         "lora_name": new_res.lora_name,
                     }
 
-            # Pre-load v2 on target backend (hold temporary ref so it cannot be evicted mid-swap).
-            target_idx = self.pool.pick_backend(new_res.lora_name, new_res.local_path)
-            self.pool.acquire(target_idx, new_res.lora_name, new_res.local_path)
+            incumbent_lora = old_res.lora_name if old_res is not None else None
+            # Pre-load v2 on an eligible backend while pinning incumbent and v2 so a failed
+            # or capacity-constrained swap never evicts the currently serving adapter.
+            eligible = list(self._eligible_backends(new_res))
+            tried_indices: list[int] = []
+            target_idx = -1
+            pinned_incumbent = False
+            acquired_new = False
+            last_busy: PoolBusyError | None = None
+            while len(tried_indices) < len(eligible):
+                remaining = [i for i in eligible if i not in tried_indices]
+                cand_idx = (
+                    self.pool.pick_backend(
+                        new_res.lora_name,
+                        new_res.adapter_ref,
+                        is_remote_hf=True,
+                        allowed_indices=remaining,
+                    )
+                    if new_res.is_remote_hf
+                    else self.pool.pick_backend(
+                        new_res.lora_name,
+                        new_res.local_path,
+                        allowed_indices=remaining,
+                    )
+                )
+                tried_indices.append(cand_idx)
+                cand_pinned = (
+                    self.pool.acquire_if_loaded(cand_idx, incumbent_lora)
+                    if incumbent_lora is not None
+                    else False
+                )
+                try:
+                    if new_res.is_remote_hf:
+                        self.pool.acquire(
+                            cand_idx, new_res.lora_name, new_res.adapter_ref, is_remote_hf=True
+                        )
+                    else:
+                        self.pool.acquire(cand_idx, new_res.lora_name, new_res.local_path)
+                    target_idx = cand_idx
+                    pinned_incumbent = cand_pinned
+                    acquired_new = True
+                    break
+                except PoolBusyError as exc:
+                    if cand_pinned and incumbent_lora is not None:
+                        self.pool.release(cand_idx, incumbent_lora)
+                    last_busy = exc
+                except Exception:
+                    if cand_pinned and incumbent_lora is not None:
+                        self.pool.release(cand_idx, incumbent_lora)
+                    raise
+            if not acquired_new:
+                assert last_busy is not None
+                raise last_busy
+
             drain_indices: list[int] = []
             try:
-                with self._routes_lock:
-                    # Serialize URI restart pointer commit with route installation so a
-                    # concurrent cold resolve can never overwrite a winning swap's pointer.
-                    if spec.uri:
-                        self.resolver.commit_uri_pointer(spec, new_res)
-                    old_res = self._resolved.get(route_name)
-                    self._route_specs[route_name] = spec
-                    self._resolved[route_name] = new_res
-                    self._swaps += 1
-                    still_referenced = (
-                        old_res is not None
-                        and any(r.lora_name == old_res.lora_name for r in self._resolved.values())
-                    )
-                    if old_res is not None and old_res.lora_name != new_res.lora_name and not still_referenced:
-                        drain_indices = self.pool.flag_drain(old_res.lora_name)
+                try:
+                    with self._routes_lock:
+                        # Serialize URI restart pointer commit with route installation so a
+                        # concurrent cold resolve can never overwrite a winning swap's pointer.
+                        if spec.uri and not new_res.is_remote_hf:
+                            self.resolver.commit_uri_pointer(spec, new_res)
+                        old_res = self._resolved.get(route_name)
+                        self._route_specs[route_name] = spec
+                        self._resolved[route_name] = new_res
+                        self._swaps += 1
+                        still_referenced = (
+                            old_res is not None
+                            and any(r.lora_name == old_res.lora_name for r in self._resolved.values())
+                        )
+                        if old_res is not None and old_res.lora_name != new_res.lora_name and not still_referenced:
+                            if pinned_incumbent and old_res.lora_name == incumbent_lora:
+                                drain_indices = self.pool.release_and_flag_drain(
+                                    target_idx, incumbent_lora
+                                )
+                                pinned_incumbent = False
+                            else:
+                                drain_indices = self.pool.flag_drain(old_res.lora_name)
+                finally:
+                    self.pool.release(target_idx, new_res.lora_name)
             finally:
-                self.pool.release(target_idx, new_res.lora_name)
+                if pinned_incumbent and incumbent_lora is not None:
+                    self.pool.release(target_idx, incumbent_lora)
 
             unloaded_now: list[int] = []
             if old_res is not None and drain_indices:
@@ -1516,8 +1782,27 @@ class CartridgeProxyServer:
             resolved = self._get_or_resolve_route(requested_model)
             if resolved is None:
                 return -1, None
-            backend_idx = self.pool.pick_backend(resolved.lora_name, resolved.local_path)
-            self.pool.acquire(backend_idx, resolved.lora_name, resolved.local_path)
+            eligible = self._eligible_backends(resolved)
+            backend_idx = (
+                self.pool.pick_backend(
+                    resolved.lora_name,
+                    resolved.adapter_ref,
+                    is_remote_hf=True,
+                    allowed_indices=eligible,
+                )
+                if resolved.is_remote_hf
+                else self.pool.pick_backend(
+                    resolved.lora_name,
+                    resolved.local_path,
+                    allowed_indices=eligible,
+                )
+            )
+            if resolved.is_remote_hf:
+                self.pool.acquire(
+                    backend_idx, resolved.lora_name, resolved.adapter_ref, is_remote_hf=True
+                )
+            else:
+                self.pool.acquire(backend_idx, resolved.lora_name, resolved.local_path)
             drain_indices: list[int] = []
             with self._routes_lock:
                 current = self._resolved.get(requested_model)
@@ -1904,11 +2189,17 @@ class CartridgeProxyServer:
                         if not isinstance(parsed, dict):
                             raise ValueError("Body must be a JSON object.")
                         route_name = str(parsed.get("route") or "").strip()
+                        raw_uri = parsed.get("uri")
+                        uri_val = "" if raw_uri is None else str(raw_uri)
+                        if not uri_val.strip():
+                            uri_val = ""
+                        elif not _is_hf_uri(uri_val.lstrip()):
+                            uri_val = uri_val.strip()
                         spec = RouteSpec(
                             name=route_name,
                             path=str(parsed.get("path") or "").strip(),
                             recipe=str(parsed.get("recipe") or "").strip(),
-                            uri=str(parsed.get("uri") or "").strip(),
+                            uri=uri_val,
                         )
                     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                         status_code = 400

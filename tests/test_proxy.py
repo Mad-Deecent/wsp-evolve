@@ -1501,3 +1501,424 @@ def test_admin_missing_host_duplicate_headers_sanitized_5xx_and_remote_auth(tmp_
                     resp_raw += chunk
             status_line = resp_raw.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
             assert int(status_line.split()[1]) == 200
+
+
+def test_remote_hf_passthrough_config_validation(tmp_path: Path) -> None:
+    # Default is False
+    cfg_path = tmp_path / "default.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "base_model": "mock-base-1.5b",
+                "backends": [{"url": "http://127.0.0.1:8000/v1"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_proxy_config(cfg_path)
+    assert cfg.backends[0].remote_hf_passthrough is False
+
+    # Explicit True works
+    true_path = tmp_path / "true.yaml"
+    true_path.write_text(
+        yaml.safe_dump(
+            {
+                "base_model": "mock-base-1.5b",
+                "backends": [{"url": "http://127.0.0.1:8000/v1", "remote_hf_passthrough": True}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_proxy_config(true_path).backends[0].remote_hf_passthrough is True
+
+    # Non-bool values are rejected in both load_proxy_config and BackendConfig
+    for bad in ("true", "false", 1, 0, None, ["true"]):
+        bad_path = tmp_path / "bad.yaml"
+        bad_path.write_text(
+            yaml.safe_dump(
+                {
+                    "base_model": "mock-base-1.5b",
+                    "backends": [{"url": "http://127.0.0.1:8000/v1", "remote_hf_passthrough": bad}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="remote_hf_passthrough must be a bool"):
+            load_proxy_config(bad_path)
+        with pytest.raises(ValueError, match="remote_hf_passthrough must be a bool"):
+            BackendConfig(url="http://127.0.0.1:8000/v1", remote_hf_passthrough=bad)  # type: ignore[arg-type]
+
+
+def test_remote_hf_passthrough_lazy_load_swap_and_rollback(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "cache"
+    resolver = CartridgeResolver(cache_dir)
+    # Fail loudly if the proxy ever tries to download locally or write URI pointers.
+    resolver._fetch_hf = lambda _s, _d: (_ for _ in ()).throw(AssertionError("must not download"))  # type: ignore[method-assign]
+    resolver.resolve = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not resolve locally"))  # type: ignore[method-assign]
+
+    with _MockVLLM() as backend:
+        cfg = ProxyConfig(
+            base_model="mock-base-1.5b",
+            backends=(BackendConfig(url=backend.url, max_loras=4, remote_hf_passthrough=True),),
+            routes={"role/math": RouteSpec(name="role/math", uri="hf://acme-org/math-lora-v1")},
+        )
+        with CartridgeProxyServer(cfg, resolver, port=0, admin_port=0) as proxy:
+            code, body, _ = _http_post_json(
+                f"{proxy.url}/chat/completions",
+                {"model": "role/math", "messages": [{"role": "user", "content": "2+2"}]},
+            )
+            assert code == 200
+            assert len(backend.load_calls) == 1
+            lora_v1 = backend.load_calls[0]
+            assert backend.loaded[lora_v1] == "acme-org/math-lora-v1"
+            assert body["model"] == lora_v1
+            # Deterministic lora_name on repeated requests and zero cache files written
+            assert list(cache_dir.iterdir()) == []
+
+            # Swap v1 -> v2 via /admin/swap
+            code, swap_res, _ = _http_post_json(
+                f"{proxy.admin_url}/admin/swap",
+                {"route": "role/math", "uri": "hf://acme-org/math-lora-v2"},
+            )
+            assert code == 200
+            assert swap_res["swapped"] is True
+            lora_v2 = swap_res["new_lora"]
+            assert lora_v2 != lora_v1
+            assert backend.loaded[lora_v2] == "acme-org/math-lora-v2"
+            assert lora_v1 not in backend.loaded
+            assert list(cache_dir.iterdir()) == []
+
+            # Swap with same URI is a no-op
+            code, noop_res, _ = _http_post_json(
+                f"{proxy.admin_url}/admin/swap",
+                {"route": "role/math", "uri": "hf://acme-org/math-lora-v2"},
+            )
+            assert code == 200
+            assert noop_res["swapped"] is False
+            assert noop_res["reason"] == "unchanged"
+
+            # Swap rollback when remote vLLM rejects the new adapter load
+            orig_load = proxy._backends[0].load_cartridge
+
+            def _fail_v3(name: str, path: Path | str, *, is_remote_hf: bool = False) -> None:
+                del is_remote_hf
+                if path == "acme-org/math-lora-v3":
+                    raise RuntimeError("remote 404 repo not found")
+                orig_load(name, path, is_remote_hf=True)
+
+            proxy._backends[0].load_cartridge = _fail_v3  # type: ignore[method-assign]
+            code, err_res, _ = _http_post_json(
+                f"{proxy.admin_url}/admin/swap",
+                {"route": "role/math", "uri": "hf://acme-org/math-lora-v3"},
+            )
+            assert code == 502
+            assert err_res["error"]["type"] == "swap_error"
+
+            # Route remains on v2 and v2 stays loaded and servable
+            code, after_body, _ = _http_post_json(
+                f"{proxy.url}/chat/completions",
+                {"model": "role/math", "messages": [{"role": "user", "content": "still v2?"}]},
+            )
+            assert code == 200
+            assert after_body["model"] == lora_v2
+            assert lora_v2 in backend.loaded
+            assert list(cache_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "bad_uri",
+    [
+        "hf://../evil",
+        "hf://owner/..",
+        "hf://owner/repo..name",
+        "hf://owner/repo/subdir",
+        "hf:///owner/repo",
+        "hf://onlyowner",
+        "hf://owner/repo@main",
+        "hf://owner/repo?download=1",
+        "hf://owner/repo#frag",
+        "hf://owner/repo\\evil",
+        "hf://owner/bad repo",
+        "hf://owner/repo\n",
+        "s3://bucket/prefix",
+        "github://owner/repo@v1",
+    ],
+)
+def test_remote_hf_passthrough_rejects_invalid_and_non_hf_uris(tmp_path: Path, bad_uri: str) -> None:
+    resolver = CartridgeResolver(tmp_path / "cache")
+    with _MockVLLM() as backend:
+        cfg = ProxyConfig(
+            base_model="mock-base-1.5b",
+            backends=(BackendConfig(url=backend.url, max_loras=2, remote_hf_passthrough=True),),
+            routes={"bad": RouteSpec(name="bad", uri=bad_uri)},
+        )
+        with CartridgeProxyServer(cfg, resolver, port=0, admin_port=0) as proxy:
+            code, body, _ = _http_post_json(
+                f"{proxy.url}/chat/completions",
+                {"model": "bad", "messages": []},
+            )
+            assert code == 400
+            assert body["error"]["type"] == "cartridge_rejected"
+            assert backend.load_calls == []
+
+
+def test_remote_hf_passthrough_rejects_local_path_on_remote_only_backend(tmp_path: Path) -> None:
+    cart = _make_dummy_cartridge(tmp_path / "local_cart")
+    resolver = CartridgeResolver(tmp_path / "cache")
+    with _MockVLLM() as backend:
+        cfg = ProxyConfig(
+            base_model="mock-base-1.5b",
+            backends=(BackendConfig(url=backend.url, max_loras=2, remote_hf_passthrough=True),),
+            routes={"local": RouteSpec(name="local", path=str(cart))},
+        )
+        with CartridgeProxyServer(cfg, resolver, port=0, admin_port=0) as proxy:
+            code, body, _ = _http_post_json(
+                f"{proxy.url}/chat/completions",
+                {"model": "local", "messages": []},
+            )
+            assert code == 400
+            assert body["error"]["type"] == "cartridge_rejected"
+            assert backend.load_calls == []
+
+
+def test_remote_hf_passthrough_mixed_backends_isolate_routes(tmp_path: Path) -> None:
+    cart = _make_dummy_cartridge(tmp_path / "local_cart")
+    cache_dir = tmp_path / "cache"
+    resolver = CartridgeResolver(cache_dir)
+    resolver._fetch_hf = lambda _s, _d: (_ for _ in ()).throw(AssertionError("must not download HF"))  # type: ignore[method-assign]
+
+    with _MockVLLM() as local_bk, _MockVLLM() as remote_bk:
+        cfg = ProxyConfig(
+            base_model="mock-base-1.5b",
+            backends=(
+                BackendConfig(url=local_bk.url, max_loras=2, remote_hf_passthrough=False),
+                BackendConfig(url=remote_bk.url, max_loras=2, remote_hf_passthrough=True),
+            ),
+            routes={
+                "local": RouteSpec(name="local", path=str(cart)),
+                "remote": RouteSpec(name="remote", uri="hf://acme-org/remote-lora"),
+            },
+        )
+        with CartridgeProxyServer(cfg, resolver, port=0, admin_port=0) as proxy:
+            code_l, body_l, _ = _http_post_json(
+                f"{proxy.url}/chat/completions",
+                {"model": "local", "messages": []},
+            )
+            assert code_l == 200
+            assert len(local_bk.load_calls) == 1
+            assert remote_bk.load_calls == []
+            assert local_bk.loaded[body_l["model"]] == str(cart.resolve())
+
+            code_r, body_r, _ = _http_post_json(
+                f"{proxy.url}/chat/completions",
+                {"model": "remote", "messages": []},
+            )
+            assert code_r == 200
+            assert len(remote_bk.load_calls) == 1
+            assert len(local_bk.load_calls) == 1
+            assert remote_bk.loaded[body_r["model"]] == "acme-org/remote-lora"
+
+            # Direct pool guard also prevents cross-mode load
+            with pytest.raises(CartridgeSecurityError):
+                proxy.pool.acquire(1, "bad-local", str(cart), is_remote_hf=False)
+            with pytest.raises(CartridgeSecurityError):
+                proxy.pool.acquire(0, "bad-remote", "acme-org/remote-lora", is_remote_hf=True)
+
+
+def test_default_remote_hf_passthrough_false_still_fetches_locally(tmp_path: Path) -> None:
+    src = _make_dummy_cartridge(tmp_path / "hf_src", marker="downloaded")
+    cache_dir = tmp_path / "cache"
+    resolver = CartridgeResolver(cache_dir)
+
+    def _fake_fetch(_repo_spec: str, dest: Path) -> None:
+        for fn in ("adapter_model.safetensors", "adapter_config.json"):
+            (dest / fn).write_bytes((src / fn).read_bytes())
+
+    resolver._fetch_hf = _fake_fetch  # type: ignore[method-assign]
+    with _MockVLLM() as backend:
+        cfg = ProxyConfig(
+            base_model="mock-base-1.5b",
+            backends=(BackendConfig(url=backend.url, max_loras=2),),
+            routes={"role/hf": RouteSpec(name="role/hf", uri="hf://acme-org/local-dl-lora")},
+        )
+        with CartridgeProxyServer(cfg, resolver, port=0, admin_port=0) as proxy:
+            code, body, _ = _http_post_json(
+                f"{proxy.url}/chat/completions",
+                {"model": "role/hf", "messages": []},
+            )
+            assert code == 200
+            loaded_path = backend.loaded[body["model"]]
+            assert loaded_path != "acme-org/local-dl-lora"
+            assert Path(loaded_path).is_dir()
+            assert Path(loaded_path).is_relative_to(cache_dir.resolve())
+
+
+def test_remote_hf_passthrough_one_slot_swap_preserves_incumbent(tmp_path: Path) -> None:
+    resolver = CartridgeResolver(tmp_path / "cache")
+    with _MockVLLM() as backend:
+        cfg = ProxyConfig(
+            base_model="mock-base-1.5b",
+            backends=(BackendConfig(url=backend.url, max_loras=1, remote_hf_passthrough=True),),
+            routes={"role/one": RouteSpec(name="role/one", uri="hf://acme-org/lora-v1")},
+        )
+        with CartridgeProxyServer(cfg, resolver, port=0, admin_port=0) as proxy:
+            code, body, _ = _http_post_json(
+                f"{proxy.url}/chat/completions",
+                {"model": "role/one", "messages": []},
+            )
+            assert code == 200
+            lora_v1 = body["model"]
+            assert backend.loaded == {lora_v1: "acme-org/lora-v1"}
+
+            # With only 1 slot, swap must reject with 429 WITHOUT evicting incumbent v1.
+            code, swap_err, _ = _http_post_json(
+                f"{proxy.admin_url}/admin/swap",
+                {"route": "role/one", "uri": "hf://acme-org/lora-v2"},
+            )
+            assert code == 429
+            assert swap_err["error"]["type"] == "slots_busy"
+            assert backend.loaded == {lora_v1: "acme-org/lora-v1"}
+            assert backend.unload_calls == []
+            assert len(backend.load_calls) == 1
+
+            # Incumbent remains servable without reloading.
+            code, body2, _ = _http_post_json(
+                f"{proxy.url}/chat/completions",
+                {"model": "role/one", "messages": []},
+            )
+            assert code == 200
+            assert body2["model"] == lora_v1
+            assert len(backend.load_calls) == 1
+
+
+def test_remote_hf_passthrough_raw_uri_rejected_in_yaml_and_admin_swap(tmp_path: Path) -> None:
+    with _MockVLLM() as backend:
+        cfg_path = tmp_path / "routes.yaml"
+        cfg_path.write_text(
+            yaml.safe_dump(
+                {
+                    "base_model": "mock-base-1.5b",
+                    "backends": [{"url": backend.url, "max_loras": 2, "remote_hf_passthrough": True}],
+                    "routes": {
+                        "dirty_yaml": {"uri": "hf://acme-org/repo\n"},
+                        "clean": {"uri": "hf://acme-org/clean-repo"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = load_proxy_config(cfg_path)
+        resolver = CartridgeResolver(tmp_path / "cache")
+        with CartridgeProxyServer(cfg, resolver, port=0, admin_port=0) as proxy:
+            code, body, _ = _http_post_json(
+                f"{proxy.url}/chat/completions",
+                {"model": "dirty_yaml", "messages": []},
+            )
+            assert code == 400
+            assert body["error"]["type"] == "cartridge_rejected"
+            assert backend.load_calls == []
+
+            for bad in ("hf://acme-org/repo\n", "  hf://acme-org/repo", "hf://acme-org/repo "):
+                code, swap_err, _ = _http_post_json(
+                    f"{proxy.admin_url}/admin/swap",
+                    {"route": "clean", "uri": bad},
+                )
+                assert code == 400, f"Expected 400 for {bad!r}, got {code}: {swap_err}"
+                assert swap_err["error"]["type"] == "cartridge_rejected"
+            assert backend.load_calls == []
+
+
+def test_proxy_config_rejects_duplicate_backend_url_with_conflicting_modes(tmp_path: Path) -> None:
+    for url_a, url_b in (
+        ("http://127.0.0.1:8000/v1", "http://127.0.0.1:8000/v1/"),
+        ("http://127.0.0.1:8000/v1", "HTTP://127.0.0.1:8000/v1"),
+        ("http://127.0.0.1/v1", "http://127.0.0.1:80/v1"),
+    ):
+        with pytest.raises(ValueError, match="conflicting remote_hf_passthrough modes"):
+            ProxyConfig(
+                base_model="mock-base-1.5b",
+                backends=(
+                    BackendConfig(url=url_a, remote_hf_passthrough=False),
+                    BackendConfig(url=url_b, remote_hf_passthrough=True),
+                ),
+            )
+        bad_yaml = tmp_path / "conflict.yaml"
+        bad_yaml.write_text(
+            yaml.safe_dump(
+                {
+                    "base_model": "mock-base-1.5b",
+                    "backends": [
+                        {"url": url_a, "remote_hf_passthrough": False},
+                        {"url": url_b, "remote_hf_passthrough": True},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="conflicting remote_hf_passthrough modes"):
+            load_proxy_config(bad_yaml)
+
+
+def test_remote_hf_passthrough_asymmetric_capacity_swap_retries_other_replica(tmp_path: Path) -> None:
+    resolver = CartridgeResolver(tmp_path / "cache")
+    with _MockVLLM() as bk0, _MockVLLM() as bk1:
+        cfg = ProxyConfig(
+            base_model="mock-base-1.5b",
+            backends=(
+                BackendConfig(url=bk0.url, max_loras=1, remote_hf_passthrough=True),
+                BackendConfig(url=bk1.url, max_loras=2, remote_hf_passthrough=True),
+            ),
+            routes={
+                "role/v1": RouteSpec(name="role/v1", uri="hf://acme-org/lora-v1"),
+                "role/other": RouteSpec(name="role/other", uri="hf://acme-org/other"),
+            },
+        )
+        with CartridgeProxyServer(cfg, resolver, port=0, admin_port=0) as proxy:
+            # Load v1 on bk0 (capacity 1, now full) and other on bk1 (capacity 2, 1 free slot).
+            code1, b1, _ = _http_post_json(
+                f"{proxy.url}/chat/completions",
+                {"model": "role/v1", "messages": []},
+            )
+            code2, _, _ = _http_post_json(
+                f"{proxy.url}/chat/completions",
+                {"model": "role/other", "messages": []},
+            )
+            assert code1 == 200 and code2 == 200
+            lora_v1 = b1["model"]
+            assert lora_v1 in bk0.loaded
+
+            # Both replicas are idle with 1 loaded slot each; tie picks bk0 first (full with incumbent v1).
+            # swap_route must NOT fail with 429 — it must unpin bk0 and preload v2 onto bk1.
+            code, swap_res, _ = _http_post_json(
+                f"{proxy.admin_url}/admin/swap",
+                {"route": "role/v1", "uri": "hf://acme-org/lora-v2"},
+            )
+            assert code == 200
+            assert swap_res["swapped"] is True
+            assert swap_res["preloaded_backend"] == 1
+            lora_v2 = swap_res["new_lora"]
+            assert bk1.loaded[lora_v2] == "acme-org/lora-v2"
+            assert lora_v1 not in bk0.loaded
+
+
+def test_remote_hf_passthrough_mixed_mode_leading_whitespace_returns_400(tmp_path: Path) -> None:
+    resolver = CartridgeResolver(tmp_path / "cache")
+    with _MockVLLM() as local_bk, _MockVLLM() as remote_bk:
+        cfg = ProxyConfig(
+            base_model="mock-base-1.5b",
+            backends=(
+                BackendConfig(url=local_bk.url, max_loras=2, remote_hf_passthrough=False),
+                BackendConfig(url=remote_bk.url, max_loras=2, remote_hf_passthrough=True),
+            ),
+            routes={"clean": RouteSpec(name="clean", uri="hf://acme-org/clean-repo")},
+        )
+        with CartridgeProxyServer(cfg, resolver, port=0, admin_port=0) as proxy:
+            for bad in ("  hf://acme-org/repo", "hf://acme-org/repo\n", " huggingface://acme-org/repo"):
+                code, body, _ = _http_post_json(
+                    f"{proxy.admin_url}/admin/swap",
+                    {"route": "clean", "uri": bad},
+                )
+                assert code == 400, f"Expected 400 for {bad!r}, got {code}: {body}"
+                assert body["error"]["type"] == "cartridge_rejected"
+            assert local_bk.load_calls == []
+            assert remote_bk.load_calls == []
