@@ -146,15 +146,24 @@ class TestPublishers(unittest.TestCase):
             )
             self.assertIn("library_name: peft", peft_card)
             self.assertIn("base_model: org/base-model", peft_card)
+            self.assertIn("license_name: mitnc-1.0", peft_card)
+            self.assertIn("## At a Glance", peft_card)
+            self.assertIn("## Quick Start", peft_card)
+            self.assertIn("PeftModel.from_pretrained", peft_card)
             self.assertIn("vllm serve org/base-model --enable-lora", peft_card)
             self.assertIn("## Scorecard", peft_card)
             self.assertIn("Gate status: **PASS**", peft_card)
             self.assertIn("unit_holdout.jsonl", peft_card)
+            self.assertIn("## How It Was Built (Donor Recipe)", peft_card)
+            self.assertIn("org/donor-model", peft_card)
+            self.assertIn("## What This Will (and Won't) Do", peft_card)
+            self.assertIn("## Technical Provenance", peft_card)
 
             gguf_card = render_model_card(
                 gguf_file, destination="alice/repo@v0.1", recipe=recipe
             )
             self.assertIn("llama-server -m <base-model.gguf> --lora cart.gguf", gguf_card)
+            self.assertIn("Ollama `Modelfile`", gguf_card)
             self.assertIn("- gguf", gguf_card)
 
     def test_huggingface_publisher_and_dry_run(self):

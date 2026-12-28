@@ -203,7 +203,8 @@ def render_model_card(
     scorecard: ScorecardSpec | None = None,
     recipe: RecipeSpec | None = None,
 ) -> str:
-    """Render a Hugging Face-compatible `README.md` model card for a WSP cartridge."""
+    """Render a plain-English, progressive-disclosure Hugging Face `README.md` model card."""
+    _root, files = collect_cartridge_files(cartridge_path)
     info = _read_cartridge_info(cartridge_path)
     fmt = str(info.get("format") or "peft")
     name = str(
@@ -212,6 +213,7 @@ def render_model_card(
         or info.get("name")
         or Path(cartridge_path).name
     )
+    title = str((recipe.title if recipe is not None else "") or name)
     base_model = str(
         (recipe.base_model.model_id if recipe is not None else "")
         or info.get("base_model")
@@ -222,46 +224,145 @@ def render_model_card(
     base_sha = str(info.get("base_config_sha256") or "")
     target_mods = info.get("target_modules") or []
     gguf_file = str(info.get("gguf_file") or "adapter_model.gguf")
+    primary_bytes = sum(
+        f.stat().st_size
+        for f in files
+        if f.suffix.lower() in (".safetensors", ".gguf")
+    )
+    size_label = f"{primary_bytes / (1024 * 1024):.2f} MB" if primary_bytes > 0 else "compact"
+    alias = re.sub(r"[^a-zA-Z0-9._-]+", "-", Path(destination).name).strip("-") or "wsp-lora"
+
+    tags = ["wsp-evolve", "weight-space-programming", "lora", fmt]
+    if recipe is not None:
+        for t in recipe.tags:
+            if t not in tags:
+                tags.append(t)
 
     fm: dict[str, Any] = {
         "license": "other",
-        "tags": ["wsp-evolve", "weight-space-programming", "lora", fmt],
+        "license_name": "mitnc-1.0",
+        "tags": tags,
     }
     if base_model:
         fm["base_model"] = base_model
     if fmt == "peft":
         fm["library_name"] = "peft"
 
+    is_adapter = fmt in ("peft", "gguf")
+    base_link = (
+        f"[`{base_model}`](https://huggingface.co/{base_model})"
+        if base_model and "/" in base_model and not base_model.startswith("/")
+        else (f"`{base_model}`" if base_model else "the matching base model")
+    )
+
     lines = [
         "---",
         yaml.safe_dump(fm, sort_keys=False).strip(),
         "---",
         "",
-        f"# {name}",
+        f"# {title}",
         "",
-        (
-            "Zero-training behavioral cartridge compiled with "
-            "[wsp-evolve](https://github.com/Mad-Deecent/wsp-evolve)."
-        ),
-        "",
-        "## Provenance",
-        "",
-        "| Field | Value |",
-        "| --- | --- |",
-        f"| Destination | `{destination}` |",
-        f"| Format | `{fmt}` |",
     ]
-    if base_model:
-        lines.append(f"| Base model | `{base_model}` |")
-    if rank is not None:
-        lines.append(f"| Rank (`r`) | `{rank}` |")
-    if dtype:
-        lines.append(f"| LoRA dtype | `{dtype}` |")
-    if target_mods:
-        lines.append(f"| Target modules | `{', '.join(str(m) for m in target_mods)}` |")
-    if base_sha:
-        lines.append(f"| Base `config.json` SHA-256 | `{base_sha[:12]}` |")
 
+    if is_adapter:
+        lines.append(
+            f"A compact **{size_label} LoRA adapter** (*not* a standalone LLM) that snaps onto "
+            f"{base_link} — built with **zero fine-tuning and zero gradient descent** using "
+            "[wsp-evolve](https://github.com/Mad-Deecent/wsp-evolve)."
+        )
+    else:
+        lines.append(
+            f"A merged checkpoint compiled from {base_link} with **zero fine-tuning** using "
+            "[wsp-evolve](https://github.com/Mad-Deecent/wsp-evolve)."
+        )
+
+    if recipe is not None and recipe.description:
+        lines.extend(["", recipe.description])
+
+    # At a Glance highlights
+    lines.extend(["", "## At a Glance", "", "| | Details |", "| --- | --- |"])
+    lines.append(f"| **Size / Format** | `{size_label}` (`{fmt}`" + (f", rank `r={rank}`" if rank is not None else "") + (f", `{dtype}`" if dtype else "") + ") |")
+    if base_model:
+        lines.append(f"| **Base model** | {base_link} |")
+    if scorecard is not None:
+        lines.append(
+            f"| **vs. Base (`N={scorecard.dataset_n}`)** | "
+            f"**{scorecard.vs_base.delta:+.4f}** (`p={scorecard.vs_base.perm_p:.4g}`) |"
+        )
+        lines.append(
+            f"| **vs. Random Control** | "
+            f"**{scorecard.vs_spectrum_matched_randctrl.delta:+.4f}** "
+            f"(`p={scorecard.vs_spectrum_matched_randctrl.perm_p:.4g}`) |"
+        )
+        lines.append(
+            f"| **Guardrails** | `{'PASS' if scorecard.guardrails_passed else 'PRESET (see scorecard)'}` (`errors={scorecard.n_errors}`) |"
+        )
+
+    # Copy-paste Quick Start
+    lines.extend(["", "## Quick Start", ""])
+    if fmt == "peft":
+        serve_base = base_model or "<base-model-id>"
+        lines.extend(
+            [
+                "### Python (`transformers` + `peft`)",
+                "",
+                "```python",
+                "import torch",
+                "from peft import PeftModel",
+                "from transformers import AutoModelForCausalLM, AutoTokenizer",
+                "",
+                f'base_id = "{serve_base}"',
+                f'adapter_id = "{destination}"',
+                "",
+                "tokenizer = AutoTokenizer.from_pretrained(base_id)",
+                'base = AutoModelForCausalLM.from_pretrained(base_id, torch_dtype=torch.bfloat16, device_map="auto")',
+                "model = PeftModel.from_pretrained(base, adapter_id)",
+                "```",
+                "",
+                "### vLLM (`--enable-lora`)",
+                "",
+                "```bash",
+                f"vllm serve {serve_base} --enable-lora \\",
+                f"  --lora-modules {alias}=<local-path-to-{destination.split('/')[-1]}>",
+                "```",
+                "",
+                "### With `evoswarm`",
+                "",
+                "```bash",
+                "evoswarm evolve initial_program.py evaluator.py \\",
+                "  --mode swarm --role-model solver=" + alias,
+                "```",
+            ]
+        )
+    elif fmt == "gguf":
+        lines.extend(
+            [
+                "### `llama.cpp`",
+                "",
+                "```bash",
+                f"llama-server -m <base-model.gguf> --lora {gguf_file} --jinja --port 8000",
+                "```",
+                "",
+                "### Ollama `Modelfile`",
+                "",
+                "```dockerfile",
+                "FROM <base-model>",
+                f"ADAPTER ./{gguf_file}",
+                "```",
+                "",
+                "*Honest note on GGUF:* Binary format is spec-verified against upstream `llama.cpp` and unit-tested (`fp32`/`fp16`/`bf16`). Live quantized (`Q4_K_M`/`Q8_0`) accuracy parity checks should be verified per base model.",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "```bash",
+                f"vllm serve <local-path-to-{destination.split('/')[-1]}>",
+                "```",
+            ]
+        )
+
+    # Scorecard / Benchmarks
     if scorecard is not None:
         lines.extend(["", "## Scorecard", ""])
         if recipe is not None:
@@ -287,41 +388,74 @@ def render_model_card(
         if scorecard.notes:
             lines.extend(["", scorecard.notes])
 
-    lines.extend(["", "## Usage", ""])
-    if fmt == "peft":
-        serve_base = base_model or "<base-model-id>"
-        alias = re.sub(r"[^a-zA-Z0-9._-]+", "-", Path(destination).name).strip("-") or "wsp-lora"
+    # Plain-English donor recipe breakdown
+    if recipe is not None and recipe.donors:
         lines.extend(
             [
-                "```bash",
-                f"vllm serve {serve_base} --enable-lora \\",
-                f"  --lora-modules {alias}=<local-path-to-{destination.split('/')[-1]}>",
-                "```",
                 "",
-                "With `evoswarm`:",
+                "## How It Was Built (Donor Recipe)",
                 "",
-                "```bash",
-                "evoswarm evolve initial_program.py evaluator.py \\",
-                "  --mode swarm --role-model solver=" + alias,
-                "```",
+                r"For each donor sharing the same base architecture and tokenizer, `wsp-evolve` computes the weight delta $\Delta W = W_{\text{donor}} - W_{\text{base}}$, extracts its top singular directions via streaming SVD, and blends them using the recipe profile below.",
+                "",
+                "| Donor | Weight | Layer Profile |",
+                "| --- | :---: | --- |",
             ]
         )
-    elif fmt == "gguf":
-        lines.extend(
-            [
-                "```bash",
-                f"llama-server -m <base-model.gguf> --lora {gguf_file} --jinja --port 8000",
-                "```",
-            ]
-        )
-    else:
-        lines.extend(
-            [
-                "```bash",
-                f"vllm serve <local-path-to-{destination.split('/')[-1]}>",
-                "```",
-            ]
-        )
+        for d in recipe.donors:
+            dlink = (
+                f"[`{d.model_id}`](https://huggingface.co/{d.model_id})"
+                if "/" in d.model_id and not d.model_id.startswith("/")
+                else f"`{d.model_id}`"
+            )
+            if isinstance(d.layer_profile, str):
+                prof = d.layer_profile
+            else:
+                prof = d.layer_profile.kind
+                if prof == "ramp" and d.layer_profile.start is not None and d.layer_profile.end is not None:
+                    prof = f"ramp `{d.layer_profile.start} → {d.layer_profile.end}`"
+                    if d.layer_profile.lo is not None and d.layer_profile.hi is not None:
+                        prof += f" (layers `{d.layer_profile.lo}–{d.layer_profile.hi}`)"
+            lines.append(f"| {dlink} | `{d.weight}` | {prof} |")
+
+    # Honest expectations
+    lines.extend(
+        [
+            "",
+            "## What This Will (and Won't) Do",
+            "",
+            "- **Will** transfer and blend compact RL post-training behaviors directly onto the matching base checkpoint without fine-tuning.",
+            "- **Will not** turn a small model into a frontier `70B+` or cloud reasoning model, or invent capabilities absent from its donor checkpoints.",
+            "- **Will not** work on a different base architecture or tokenizer — pair strictly with the base model listed above.",
+            "- **License:** Distributed under **MITNC-1.0** (source-available license with specific exclusions — see [LICENSE](https://github.com/Mad-Deecent/wsp-evolve/blob/main/LICENSE)).",
+        ]
+    )
+
+    # Technical provenance at the bottom (progressive disclosure)
+    lines.extend(
+        [
+            "",
+            "## Technical Provenance",
+            "",
+            "| Field | Value |",
+            "| --- | --- |",
+            f"| Recipe slug | `{name}` |",
+            f"| Destination | `{destination}` |",
+            f"| Format | `{fmt}` |",
+        ]
+    )
+    if base_model:
+        lines.append(f"| Base model | `{base_model}` |")
+    if rank is not None:
+        lines.append(f"| Rank (`r`) | `{rank}` |")
+    if dtype:
+        lines.append(f"| LoRA dtype | `{dtype}` |")
+    if target_mods:
+        lines.append(f"| Target modules | `{', '.join(str(m) for m in target_mods)}` |")
+    if base_sha:
+        lines.append(f"| Base `config.json` SHA-256 | `{base_sha[:12]}` |")
+    if recipe is not None:
+        lines.append(f"| Recipe SHA-256 | `{recipe.canonical_sha256()[:12]}` |")
+        lines.append(f"| Rebuild command | `wsp build {recipe.slug} --bases-dir ./bases --out ./out` |")
 
     lines.append("")
     return "\n".join(lines)
