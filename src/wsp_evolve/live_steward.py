@@ -1043,12 +1043,19 @@ class LiveRecipeSteward:
                     tags=["telemetry-alert"],
                 )
 
-            if prev_path is None or not prev_path.is_dir() or not self._current_lora_name:
-                missing_reason = (
-                    "missing_baseline_cartridge"
-                    if (prev_path is None or not prev_path.is_dir())
-                    else "missing_baseline_identity"
-                )
+            actual_baseline_lora = _try_expected_lora_name(self.route_name, prev_path)
+            if (
+                prev_path is None
+                or not prev_path.is_dir()
+                or not self._current_lora_name
+                or actual_baseline_lora != self._current_lora_name
+            ):
+                if prev_path is None or not prev_path.is_dir():
+                    missing_reason = "missing_baseline_cartridge"
+                elif not self._current_lora_name:
+                    missing_reason = "missing_baseline_identity"
+                else:
+                    missing_reason = "baseline_identity_mismatch"
                 report_path = self._persist_report(
                     "rejected",
                     seq,
@@ -1152,6 +1159,35 @@ class LiveRecipeSteward:
                 )
 
             swap_res: dict[str, Any] | None = None
+            rechecked_baseline_lora = _try_expected_lora_name(self.route_name, prev_path)
+            if rechecked_baseline_lora != self._current_lora_name:
+                report_path = self._persist_report(
+                    "rejected",
+                    seq,
+                    {
+                        "decision": "rejected",
+                        "reason": "baseline_identity_mismatch",
+                        "version": self.version,
+                        "route": self.route_name,
+                        "baseline_sha256": baseline_sha,
+                        "candidate_sha256": candidate_sha,
+                        "candidate_path": str(compiled_dir),
+                        "canary": canary_dict,
+                        "trigger": trigger,
+                        "timestamp": time.time(),
+                    },
+                )
+                return StewardDecision(
+                    decision="rejected",
+                    reason="baseline_identity_mismatch",
+                    version=self.version,
+                    route_name=self.route_name,
+                    report_path=report_path,
+                    candidate_sha256=candidate_sha,
+                    baseline_sha256=baseline_sha,
+                    canary=canary_dict,
+                    trigger=trigger,
+                )
             cand_expected_lora = _try_expected_lora_name(self.route_name, compiled_dir)
             if not cand_expected_lora:
                 report_path = self._persist_report(

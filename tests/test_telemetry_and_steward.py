@@ -993,6 +993,32 @@ def test_rollback_failure_suspends_and_negative_swap_ack(tmp_path: Path) -> None
             require_lora_name=True,
         )
 
+    # Deleted baseline weights or modified baseline contents after init reject with zero swaps.
+    tamper_dir = _make_dummy_cartridge(tmp_path / "tamper_base", marker="v1")
+    tamper_swaps: list[Path] = []
+    tamper_steward = LiveRecipeSteward(
+        base_recipe=base,
+        proxy_admin_url="http://127.0.0.1:8082",
+        route_name="coder",
+        report_dir=tmp_path / "reports_tamper",
+        current_cartridge_path=tamper_dir,
+        compile_fn=_compile_stub,
+        swap_fn=lambda rt, p: (tamper_swaps.append(p), {"swapped": True, "route": rt, "new_lora": _expected_lora(rt, p)})[1],
+        canary_fn=lambda _b, _c, _p: CanaryResult(baseline_score=0.5, candidate_score=0.8, guardrails_passed=True),
+    )
+    # 1) Modified baseline config/weights -> hash mismatch.
+    (tamper_dir / "adapter_config.json").write_text(json.dumps({"r": 4, "lora_alpha": 4, "marker": "tampered"}), encoding="utf-8")
+    d_mod = tamper_steward.step({"metrics": ["score_delta"]})
+    assert d_mod.decision == "rejected"
+    assert d_mod.reason == "baseline_identity_mismatch"
+    assert tamper_swaps == []
+    # 2) Deleted baseline safetensors -> missing file rejected before swap.
+    (tamper_dir / "adapter_model.safetensors").unlink()
+    d_del = tamper_steward.step({"metrics": ["score_delta"]})
+    assert d_del.decision == "rejected"
+    assert d_del.reason == "baseline_identity_mismatch"
+    assert tamper_swaps == []
+
     # Reconciling to a different path without explicit lora_name updates identity (never stays stale).
     v1_alt = _make_dummy_cartridge(tmp_path / "v1_alt", marker="alt")
     v1_alt_lora = _expected_lora("coder", v1_alt)
