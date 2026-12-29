@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import re
 import tempfile
 import threading
 import time
@@ -26,6 +27,29 @@ from wsp_evolve.proxy import _hash_cartridge_dir, _safe_slug
 from wsp_evolve.schema import LayerProfileSpec, RecipeSpec
 
 logger = logging.getLogger(__name__)
+
+
+_CANARY_REPORT_RE = re.compile(r"^canary-([0-9]+)-.*\.json$")
+
+
+def _scan_max_step_seq(report_dir: Path) -> int:
+    """Return the highest canary report sequence number present in `report_dir`."""
+    max_seq = 0
+    try:
+        entries = list(report_dir.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        match = _CANARY_REPORT_RE.match(entry.name)
+        if match is None:
+            continue
+        try:
+            if not entry.is_file():
+                continue
+        except OSError:
+            continue
+        max_seq = max(max_seq, int(match.group(1)))
+    return max_seq
 
 
 def _try_expected_lora_name(route_name: str, cartridge_dir: Path | None) -> str | None:
@@ -781,7 +805,12 @@ class LiveRecipeSteward:
         admin_token: str = "",
         board_client: BoardAlertClient | None = None,
         mutation_bounds: MutationBounds | None = None,
+        initial_step_seq: int | None = None,
     ) -> None:
+        if initial_step_seq is not None and (
+            isinstance(initial_step_seq, bool) or not isinstance(initial_step_seq, int) or initial_step_seq < 0
+        ):
+            raise ValueError(f"initial_step_seq must be a non-negative integer, got {initial_step_seq!r}.")
         self.current_recipe = base_recipe
         self.proxy_admin_url = proxy_admin_url.strip().rstrip("/")
         self.route_name = route_name
@@ -809,7 +838,7 @@ class LiveRecipeSteward:
         self._current_lora_name: str | None = (
             explicit_lora or _try_expected_lora_name(self.route_name, self.current_cartridge_path)
         )
-        self._step_seq = 0
+        self._step_seq = max(_scan_max_step_seq(self.report_dir), int(initial_step_seq or 0))
         self._lock = threading.Lock()
 
     def reconcile(

@@ -1249,3 +1249,74 @@ def test_gmm_stationary_fpr_and_sensitivity() -> None:
 
     assert total_draws == 4000
     assert (total_fp / total_draws) <= 0.01
+
+
+def test_live_steward_resumes_step_seq_from_existing_reports(tmp_path: Path) -> None:
+    base = _make_sample_recipe()
+    v1_dir = _make_dummy_cartridge(tmp_path / "v1", marker="v1")
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    r1 = report_dir / "canary-0001-rejected.json"
+    r3 = report_dir / "canary-0003-accepted.json"
+    r1.write_text('{"decision": "rejected", "sentinel": 1}\n', encoding="utf-8")
+    r3.write_text('{"decision": "accepted", "sentinel": 3}\n', encoding="utf-8")
+    # Non-matching, temp, and directory entries must be ignored safely.
+    (report_dir / ".canary-0099-accepted.json.tmp").write_text("{}", encoding="utf-8")
+    (report_dir / "notes.json").write_text("{}", encoding="utf-8")
+    (report_dir / "canary-0050-dir.json").mkdir()
+
+    def _compile_stub(recipe: RecipeSpec, out_dir: Path) -> Path:
+        return _make_dummy_cartridge(out_dir, marker=f"w={recipe.donors[0].weight}")
+
+    steward = LiveRecipeSteward(
+        base_recipe=base,
+        proxy_admin_url="http://127.0.0.1:8082",
+        route_name="coder",
+        report_dir=report_dir,
+        current_cartridge_path=v1_dir,
+        compile_fn=_compile_stub,
+        swap_fn=lambda rt, p: {"swapped": True, "route": rt, "new_lora": _expected_lora(rt, p)},
+        canary_fn=lambda _b, _c, _p: CanaryResult(baseline_score=0.7, candidate_score=0.6, guardrails_passed=True),
+    )
+    dec = steward.step({"metrics": ["score_delta"]})
+    assert dec.report_path.name == "canary-0004-rejected.json"
+    assert json.loads(r1.read_text(encoding="utf-8"))["sentinel"] == 1
+    assert json.loads(r3.read_text(encoding="utf-8"))["sentinel"] == 3
+
+
+def test_live_steward_initial_step_seq_and_validation(tmp_path: Path) -> None:
+    base = _make_sample_recipe()
+    v1_dir = _make_dummy_cartridge(tmp_path / "v1", marker="v1")
+
+    def _compile_stub(recipe: RecipeSpec, out_dir: Path) -> Path:
+        return _make_dummy_cartridge(out_dir, marker=f"w={recipe.donors[0].weight}")
+
+    def _make_steward(report_dir: Path, initial_step_seq: Any = None) -> LiveRecipeSteward:
+        return LiveRecipeSteward(
+            base_recipe=base,
+            proxy_admin_url="http://127.0.0.1:8082",
+            route_name="coder",
+            report_dir=report_dir,
+            current_cartridge_path=v1_dir,
+            compile_fn=_compile_stub,
+            swap_fn=lambda rt, p: {"swapped": True, "route": rt, "new_lora": _expected_lora(rt, p)},
+            canary_fn=lambda _b, _c, _p: CanaryResult(baseline_score=0.7, candidate_score=0.6, guardrails_passed=True),
+            initial_step_seq=initial_step_seq,
+        )
+
+    # Empty directory with explicit initial_step_seq=10 -> next report is canary-0011-*.json.
+    empty_dir = tmp_path / "reports_empty"
+    steward_empty = _make_steward(empty_dir, initial_step_seq=10)
+    assert steward_empty.step({"metrics": ["score_delta"]}).report_path.name == "canary-0011-rejected.json"
+
+    # Existing files higher than initial_step_seq -> max(scanned, initial_step_seq) wins.
+    higher_dir = tmp_path / "reports_higher"
+    higher_dir.mkdir(parents=True, exist_ok=True)
+    (higher_dir / "canary-0025-accepted.json").write_text("{}", encoding="utf-8")
+    steward_higher = _make_steward(higher_dir, initial_step_seq=10)
+    assert steward_higher.step({"metrics": ["score_delta"]}).report_path.name == "canary-0026-rejected.json"
+
+    # Invalid initial_step_seq values raise ValueError.
+    for bad in (-1, True, False, 1.5, "10"):
+        with pytest.raises(ValueError, match="initial_step_seq"):
+            _make_steward(tmp_path / "reports_invalid", initial_step_seq=bad)
