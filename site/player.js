@@ -1,5 +1,15 @@
 const el = (id) => document.getElementById(id);
-let playing = !matchMedia("(prefers-reduced-motion: reduce)").matches,
+function viewerVisible() {
+  const host = el("viewer");
+  if (!host) return false;
+  let cur = host;
+  while (cur) {
+    if (cur.tagName === "DETAILS" && !cur.open) return false;
+    cur = cur.parentElement;
+  }
+  return true;
+}
+let playing = false,
   at = 0,
   last = 0,
   previous = -1;
@@ -40,7 +50,7 @@ function set(t) {
   }
 }
 function frame(now) {
-  if (playing && !document.hidden && now - last >= 1000 / 32) {
+  if (playing && viewerVisible() && !document.hidden && now - last >= 1000 / 32) {
     set(at + min(0.1, (now - last) / 1000));
     last = now;
   }
@@ -72,6 +82,10 @@ if (!document.fullscreenEnabled) el("full").hidden = true;
 el("full").onclick = () =>
   document.fullscreenElement ? document.exitFullscreen() : el("viewer").requestFullscreen();
 document.addEventListener("keydown", (e) => {
+  if (!viewerVisible()) return;
+  const host = el("viewer");
+  const focused = host.contains(document.activeElement) || document.fullscreenElement === host;
+  if (!focused) return;
   if (e.target.matches("summary,input,select,a,#align button") || e.altKey || e.metaKey || e.ctrlKey)
     return;
   if (e.key === " " && e.target.tagName !== "BUTTON") {
@@ -333,7 +347,15 @@ function stopHere() {
   playing = false;
   set(at);
 }
+function openAncestors(node) {
+  let cur = node;
+  while (cur) {
+    if (cur.tagName === "DETAILS") cur.open = true;
+    cur = cur.parentElement;
+  }
+}
 function replay(t) {
+  openAncestors(el("viewer"));
   el("viewer").scrollIntoView({ block: "start" });
   playing = true;
   last = performance.now();
@@ -343,8 +365,10 @@ function replay(t) {
 el("ask").onclick = async () => {
   stopHere();
   if (document.fullscreenElement) await document.exitFullscreen();
-  el("try").scrollIntoView();
-  el("try").querySelector("a").focus({ preventScroll: true });
+  const dest = el("m3-results") || el("try");
+  dest.scrollIntoView();
+  const focusable = dest.querySelector("a,summary,h2") || dest;
+  focusable.focus({ preventScroll: true });
 };
 document.querySelectorAll("[data-case]").forEach(
   (button) =>
@@ -356,19 +380,23 @@ document.querySelectorAll("[data-case]").forEach(
 );
 document.querySelectorAll("details").forEach((d) =>
   d.addEventListener("toggle", () => {
-    if (d.open) stopHere();
+    if (d.contains(el("viewer")) && !d.open) {
+      stopHere();
+    } else if (!d.contains(el("viewer")) && d.open) {
+      stopHere();
+    }
   }),
 );
 function visit(id) {
   const target = el(id);
   if (!target) return;
+  openAncestors(target);
   if (id === "viewer") {
     outcome = "pass";
     replay(0);
     return;
   }
   stopHere();
-  if (target.tagName === "DETAILS") target.open = true;
   target.scrollIntoView({ block: "start" });
 }
 for (const link of document.links) {

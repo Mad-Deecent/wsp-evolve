@@ -85,3 +85,82 @@ class SiteTest(unittest.TestCase):
             build.safe_file(self.root, __file__)
         with self.assertRaises(ValueError):
             build.count(float("nan"), 16)
+
+    def test_redesign_structure_and_metrics(self):
+        html = build.render()
+        # Exactly one H1, owning the plain-English hero headline (viewer H1 demoted).
+        self.assertEqual(html.count("<h1"), 1)
+        self.assertIn("<h1>Can a small AI upgrade its own brain while solving a hard puzzle?</h1>", html)
+        viewer_src = (build.SITE / "viewer.html").read_text(encoding="utf-8")
+        self.assertNotIn("<h1", viewer_src)
+
+        # Hero appears strictly before the collapsed animation primer & viewer.
+        self.assertLess(html.index('id="hero"'), html.index('id="viewer"'))
+        self.assertLess(html.index('id="how-it-works"'), html.index('id="m3-results"'))
+        self.assertLess(html.index('id="m3-results"'), html.index('id="go-deeper"'))
+
+        # Exact M3 values, swap accounting, and explicit exploratory caveats.
+        for token in (
+            "0.829",
+            "0.706",
+            "0.676",
+            "0.372",
+            "0.949",
+            "2.500",
+            "p = 0.25",
+            "76 live swap operations",
+            "6/12",
+            "3/12",
+            "Exploratory M3 summary",
+            "public artifacts pending",
+            "binary_fuse_filter",
+            "29 Dec 2026",
+            "proceedings.colm.cc",
+            "TTTDiscover_ICML26.pdf",
+        ):
+            self.assertIn(token, html)
+
+        # Stale offline-only claim removed.
+        self.assertNotIn("The code passed offline tests.", html)
+        self.assertNotIn("That’s still open.", html)
+        self.assertNotIn("That's still open.", html)
+
+        # Player initializes paused and scopes keyboard shortcuts to visible/focused viewer.
+        player_js = (build.SITE / "player.js").read_text(encoding="utf-8")
+        self.assertIn("let playing = false", player_js)
+        self.assertIn("viewerVisible()", player_js)
+        self.assertIn("openAncestors(", player_js)
+
+    def test_no_external_runtime_deps_and_zero_leaks(self):
+        html = build.render()
+        for bad_dep in ("<script src=", '<link rel="stylesheet" href="http', "@import url(http", '<img src="http'):
+            self.assertNotIn(bad_dep.lower(), html.lower())
+
+        forbidden = (
+            "/home/",
+            "nyx",
+            "aether",
+            "reze",
+            "k8s-node",
+            "homelab",
+            "ethel",
+            "gyminspect",
+            "codex-0",
+            "agy-0",
+            "envoy-gateway",
+            "agent-router-actors",
+            "ate-research",
+            "2g.48gb",
+            "oratomic",
+            "tamir",
+        )
+        # Check generated HTML and all site source files (excluding this test file).
+        html_low = html.lower()
+        for word in forbidden:
+            self.assertNotIn(word, html_low, f"Forbidden term {word!r} in generated HTML")
+        for path in build.SITE.iterdir():
+            if not path.is_file() or path.name == "test_build.py":
+                continue
+            txt = path.read_text(encoding="utf-8").lower()
+            for word in forbidden:
+                self.assertNotIn(word, txt, f"Forbidden term {word!r} in {path.name}")
