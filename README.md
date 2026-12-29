@@ -8,8 +8,6 @@
 
 `wsp-evolve` extracts compact, hot-swappable PEFT/vLLM LoRA cartridges (`9–35 MB`) directly from differences between a base model and one or more RL post-trained donor checkpoints using streaming SVD — **zero gradient descent, zero fine-tuning, `<1.5 GB` host RAM**.
 
-[Watch the 92-second introduction](https://mad-deecent.github.io/wsp-evolve/) · [Browse the findings](https://mad-deecent.github.io/wsp-evolve/#findings) · [Update the page](site/README.md)
-
 ## In Plain English
 
 Instead of downloading and running several separate multi-GB checkpoints, load **one** base model once and snap on tiny **`9–35 MB` behavioral "cartridges"** (LoRA adapters) compiled from compatible open RL checkpoints in ~60 seconds — **zero fine-tuning, zero training data needed**. Export the same `~2 KB` YAML recipe to **vLLM**, **PEFT**, **`llama.cpp`**, **Ollama**, or **LM Studio**.
