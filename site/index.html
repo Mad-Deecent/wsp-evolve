@@ -22,6 +22,7 @@
   <h1>Can a small AI upgrade its own brain while solving a hard puzzle?</h1>
   <p class="hero-lead">Normally an AI stays frozen while it works on a problem. We test whether an 8B model can mix lightweight skill packs (&ldquo;cartridges&rdquo;) on the fly&mdash;in about 12 seconds on CPU, with zero gradient training&mdash;using its own live mistakes to beat a frozen AI on the same 30-minute clock.</p>
   <figure class="hero-chart">
+    <div class="hero-chart-scroll">
     <svg viewBox="0 0 820 278" role="img" aria-labelledby="hero-chart-title hero-chart-desc">
       <title id="hero-chart-title">26-circle packing scores across three strategies (exploratory M3 summary)</title>
       <desc id="hero-chart-desc">Horizontal bars showing mean scores out of the published AlphaEvolve target (1.000 = 2.635 radii sum), starting from 0.372. Telemetry-guided adaptation (Arm B) averaged 0.829 with triplet scores 0.710, 0.828, and 0.949. Frozen baseline (Arm A) averaged 0.706 with triplet scores 0.659, 0.694, and 0.765. Blind random tweaks (Arm C) averaged 0.676 with triplet scores 0.709, 0.642, and 0.676.</desc>
@@ -84,6 +85,8 @@
       <circle cx="29" cy="256" r="4.5" fill="#cbd5e1"/>
       <text x="41" y="260" fill="#94a3b8" font-size="11.5">Dots = individual 30-min blocks (3 paired triplets). Vertical bars = arm mean. Bars start at the 0.372 baseline.</text>
     </svg>
+    </div>
+    <p class="mobile-scroll-hint">Swipe horizontally to inspect the full chart &rarr;</p>
     <figcaption>Exploratory M3 summary (N=3 paired triplets, 26-circle packing, all adaptation overhead charged to adaptive arms) &middot; public artifacts pending.</figcaption>
   </figure>
 </section>
@@ -113,7 +116,7 @@
 
 <section class="part" id="m3-results">
   <small>EXPLORATORY M3 SUMMARY &middot; PUBLIC ARTIFACTS PENDING</small>
-  <h2>What we actually found (circle packing, n = 26)</h2>
+  <h2 id="m3-results-heading" tabindex="-1">What we actually found (circle packing, n = 26)</h2>
   <p>On the unmodified OpenEvolve <code>circle_packing</code> task (<code>openevolve@d3061981</code>, 26 non-overlapping circles in a unit square, starting score <code>0.372</code>, published AlphaEvolve target <code>1.000 = 2.635</code> radii sum), <strong>telemetry-guided adaptation (Arm B) led all 3 paired triplets under equal 30-minute wall time</strong>&mdash;even with every second of compile, upload, swap, and quiz overhead counted against its clock (46.0 avg evaluations vs. 59.3 for frozen Arm A).</p>
   <p class="fine"><strong>Important scope:</strong> This is an exploratory N=3 advantage under equal wall time (exact two-sided sign-test floor <code>p = 0.25</code>). Whether <em>live state-aligned telemetry</em> specifically causes the gain remains unresolved pending the running placebo replication.</p>
 

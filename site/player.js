@@ -366,9 +366,9 @@ el("ask").onclick = async () => {
   stopHere();
   if (document.fullscreenElement) await document.exitFullscreen();
   const dest = el("m3-results") || el("try");
-  dest.scrollIntoView();
-  const focusable = dest.querySelector("a,summary,h2") || dest;
-  focusable.focus({ preventScroll: true });
+  const heading = el("m3-results-heading") || dest;
+  dest.scrollIntoView({ block: "start" });
+  heading.focus({ preventScroll: true });
 };
 document.querySelectorAll("[data-case]").forEach(
   (button) =>
