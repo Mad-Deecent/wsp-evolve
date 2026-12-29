@@ -125,11 +125,17 @@ class SiteTest(unittest.TestCase):
         self.assertNotIn("That’s still open.", html)
         self.assertNotIn("That's still open.", html)
 
-        # Player initializes paused and scopes keyboard shortcuts to visible/focused viewer.
+        # Player initializes paused, scopes keyboard shortcuts, and transfers focus cleanly.
         player_js = (build.SITE / "player.js").read_text(encoding="utf-8")
         self.assertIn("let playing = false", player_js)
         self.assertIn("viewerVisible()", player_js)
         self.assertIn("openAncestors(", player_js)
+        self.assertIn('el("m3-results-heading")', player_js)
+        self.assertIn('aria-controls="m3-results"', html)
+        self.assertIn('id="m3-results-heading" tabindex="-1"', html)
+        # Hero chart stays legible on narrow mobile viewports via scroll container + min-width.
+        self.assertIn('class="hero-chart-scroll"', html)
+        self.assertIn("min-width: 720px", html)
 
     def test_no_external_runtime_deps_and_zero_leaks(self):
         html = build.render()
