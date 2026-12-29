@@ -1330,17 +1330,12 @@ def test_live_steward_initial_step_seq_and_validation(tmp_path: Path, monkeypatc
     hist_report.write_text('{"decision": "rejected", "sentinel": 1}\n', encoding="utf-8")
 
     real_iterdir = Path.iterdir
-    real_is_file = Path.is_file
+    real_stat = Path.stat
 
     def _fail_iterdir(self: Path):
         if self == scan_fail_dir:
             raise PermissionError("simulated iterdir failure")
         return real_iterdir(self)
-
-    def _fail_is_file(self: Path) -> bool:
-        if self == hist_report:
-            raise PermissionError("simulated stat failure")
-        return real_is_file(self)
 
     with monkeypatch.context() as mp:
         mp.setattr(Path, "iterdir", _fail_iterdir)
@@ -1348,11 +1343,20 @@ def test_live_steward_initial_step_seq_and_validation(tmp_path: Path, monkeypatc
             _make_steward(scan_fail_dir)
     assert json.loads(hist_report.read_text(encoding="utf-8"))["sentinel"] == 1
 
-    with monkeypatch.context() as mp:
-        mp.setattr(Path, "is_file", _fail_is_file)
-        with pytest.raises(PermissionError, match="stat"):
-            _make_steward(scan_fail_dir)
-    assert json.loads(hist_report.read_text(encoding="utf-8"))["sentinel"] == 1
+    for exc_cls, msg in (
+        (PermissionError, "simulated stat permission failure"),
+        (FileNotFoundError, "simulated stat enoent failure"),
+    ):
+        def _fail_stat(self: Path, *args: Any, _exc: type[OSError] = exc_cls, _msg: str = msg, **kwargs: Any):
+            if self == hist_report:
+                raise _exc(_msg)
+            return real_stat(self, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "stat", _fail_stat)
+            with pytest.raises(exc_cls, match=msg):
+                _make_steward(scan_fail_dir)
+        assert json.loads(hist_report.read_text(encoding="utf-8"))["sentinel"] == 1
 
     # Invalid initial_step_seq values raise ValueError.
     for bad in (-1, True, False, 1.5, "10"):
