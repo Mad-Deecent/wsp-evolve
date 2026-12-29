@@ -144,14 +144,59 @@ class SiteTest(unittest.TestCase):
         ):
             self.assertNotIn(insider, visible_text, f"Insider term {insider!r} leaked above <details>")
 
-        # Full rigorous metrics, accounting, and caveats stay preserved inside #study-details.
+        # Helper to extract inner HTML/text of a specific section/details element by id.
+        def extract_element(source, elem_id, tag):
+            class Grab(HTMLParser):
+                def __init__(self):
+                    super().__init__()
+                    self.depth = 0
+                    self.parts = []
+
+                def handle_starttag(self, t, attrs):
+                    if self.depth > 0:
+                        self.depth += 1 if t == tag else 0
+                        self.parts.append(self.get_starttag_text())
+                    elif t == tag and dict(attrs).get("id") == elem_id:
+                        self.depth = 1
+                        self.parts.append(self.get_starttag_text())
+
+                def handle_endtag(self, t):
+                    if self.depth > 0:
+                        self.parts.append(f"</{t}>")
+                        if t == tag:
+                            self.depth -= 1
+
+                def handle_data(self, data):
+                    if self.depth > 0:
+                        self.parts.append(data)
+
+            g = Grab()
+            g.feed(source)
+            return "".join(g.parts)
+
+        hero_html = extract_element(html, "hero", "section")
+        self.assertTrue(hero_html)
+        for hero_token in ("82.9% avg", "70.6% avg", "67.6% avg", "Start 37.2%", "2.635 radii"):
+            self.assertIn(hero_token, hero_html)
+
+        # Full rigorous metrics, all 9 endpoint rows, accounting, and caveats live inside #study-details.
+        study_html = extract_element(html, "study-details", "details")
+        self.assertTrue(study_html)
+        for row_marker in (
+            "<td>0.659</td>",
+            "<td>0.710</td>",
+            "<td>0.709</td>",
+            "<td>0.694</td>",
+            "<td>0.828</td>",
+            "<td>0.642</td>",
+            "<td>0.765</td>",
+            "<td>0.949</td>",
+            "<td>0.676</td>",
+        ):
+            self.assertIn(row_marker, study_html, f"Missing endpoint row {row_marker}")
         for token in (
-            "0.829",
-            "0.706",
-            "0.676",
-            "0.372",
-            "0.949",
             "2.500",
+            "0.372",
             "p = 0.25",
             "76 live swap operations",
             "6/12",
@@ -160,10 +205,13 @@ class SiteTest(unittest.TestCase):
             "public artifacts pending",
             "binary_fuse_filter",
             "29 Dec 2026",
-            "proceedings.colm.cc",
-            "TTTDiscover_ICML26.pdf",
         ):
-            self.assertIn(token, html)
+            self.assertIn(token, study_html)
+        for lit_token in ("proceedings.colm.cc", "TTTDiscover_ICML26.pdf"):
+            self.assertIn(lit_token, html)
+
+        # Ensure causal overclaim stays removed.
+        self.assertNotIn("showing the guidance matters", html)
 
         # Stale offline-only claim removed.
         self.assertNotIn("The code passed offline tests.", html)
