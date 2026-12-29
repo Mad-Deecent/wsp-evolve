@@ -285,6 +285,34 @@ def finalize_block_repos(
     return rollback_ok, deleted, errors, reset_err
 
 
+def worker_can_dispatch(
+    expired: bool,
+    pause_event: threading.Event,
+    abort_event: threading.Event,
+) -> bool:
+    """Return False when budget expired, rollback aborted the block, or workers are paused."""
+    return (not expired) and (not abort_event.is_set()) and pause_event.is_set()
+
+
+def validate_prereg_file(prereg_path: Path, expected_prereg: dict[str, Any]) -> str:
+    """Recompute and verify stored config_sha256 on disk; fail closed on tampering or mismatch."""
+    expected_sha = canonical_config_sha256(expected_prereg)
+    if prereg_path.exists():
+        existing = json.loads(prereg_path.read_text(encoding="utf-8"))
+        recomp_sha = canonical_config_sha256(existing)
+        stored_sha = str(existing.get("config_sha256") or "")
+        if stored_sha and stored_sha != recomp_sha:
+            raise RuntimeError(
+                f"Stored prereg config_sha256 invalid in {prereg_path}: "
+                f"stored={stored_sha!r}, recomputed={recomp_sha!r}"
+            )
+        if recomp_sha != expected_sha:
+            raise RuntimeError(
+                f"Refusing to overwrite {prereg_path}: config_sha256 {recomp_sha!r} != {expected_sha!r}"
+            )
+    return expected_sha
+
+
 def _run_single_block(
     *,
     entry: dict[str, Any],
@@ -354,6 +382,7 @@ def _run_single_block(
     state_lock = threading.Lock()
     pause_event = threading.Event()
     pause_event.set()
+    abort_event = threading.Event()
     inflight_cond = threading.Condition()
     inflight_count = 0
 
@@ -419,13 +448,13 @@ def _run_single_block(
     def _worker(wid: int) -> None:
         nonlocal best_code, best_score, best_t, last_improve_t, attempt_counter, top_archive
         nonlocal valid_subs, eval_failures, truncations, http_errors, last_error, inflight_count
-        while not budget.expired():
+        while not budget.expired() and not abort_event.is_set():
             if not pause_event.wait(timeout=1.0):
                 continue
-            if budget.expired():
+            if budget.expired() or abort_event.is_set():
                 break
             with inflight_cond:
-                if not pause_event.is_set() or budget.expired():
+                if not worker_can_dispatch(budget.expired(), pause_event, abort_event):
                     continue
                 inflight_count += 1
             try:
@@ -696,6 +725,7 @@ def _run_single_block(
                 rollback_ok = False
                 rollback_err = f"{type(rb_exc).__name__}: {rb_exc}"
             if not rollback_ok:
+                abort_event.set()
                 rec = {
                     "t_s": round(budget.elapsed_s, 2),
                     "tick_idx": tick_idx,
