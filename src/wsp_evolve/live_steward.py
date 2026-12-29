@@ -33,20 +33,18 @@ _CANARY_REPORT_RE = re.compile(r"^canary-([0-9]+)-.*\.json$")
 
 
 def _scan_max_step_seq(report_dir: Path) -> int:
-    """Return the highest canary report sequence number present in `report_dir`."""
+    """Return the highest canary report sequence number present in `report_dir`.
+
+    Propagates `OSError` if directory enumeration or matching-entry inspection
+    fails so initialization fails closed instead of resetting `_step_seq` and
+    risking overwriting earlier canary reports.
+    """
     max_seq = 0
-    try:
-        entries = list(report_dir.iterdir())
-    except OSError:
-        return 0
-    for entry in entries:
+    for entry in report_dir.iterdir():
         match = _CANARY_REPORT_RE.match(entry.name)
         if match is None:
             continue
-        try:
-            if not entry.is_file():
-                continue
-        except OSError:
+        if not entry.is_file():
             continue
         max_seq = max(max_seq, int(match.group(1)))
     return max_seq
