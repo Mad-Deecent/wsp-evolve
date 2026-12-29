@@ -1,3 +1,6 @@
+> **Repository consolidated:** Active development has moved to [**Mad-Deecent/wsp-workbench**](https://github.com/Mad-Deecent/wsp-workbench) (`packages/wsp-evolve/`).  
+> This repository is preserved for Wave 1 provenance under tag [`wave1-frozen`](https://github.com/Mad-Deecent/wsp-evolve/tree/wave1-frozen). See `MIGRATION.md` in `wsp-workbench` for full cutover details.
+
 # `wsp-evolve`
 
 [![CI](https://github.com/Mad-Deecent/wsp-evolve/actions/workflows/ci.yml/badge.svg)](https://github.com/Mad-Deecent/wsp-evolve/actions/workflows/ci.yml)
