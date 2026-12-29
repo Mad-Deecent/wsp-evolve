@@ -19,6 +19,7 @@ from run_placebo_replication import (  # noqa: E402
     delete_tracked_staging_repos,
     exact_paired_sign_flip_p,
     extract_placebo_bank,
+    finalize_block_repos,
     propose_telemetry_guided_mutation,
     select_tick_window_stats,
     starting_recipe_dict,
@@ -161,3 +162,43 @@ def test_canonical_config_sha256_detects_drift() -> None:
 def test_attempt_seed_worker_independent() -> None:
     assert compute_attempt_seed(41000, 1) == compute_attempt_seed(41000, 1)
     assert compute_attempt_seed(41000, 1) != compute_attempt_seed(41000, 2)
+
+
+def test_finalize_block_repos_retains_active_on_failed_rollback() -> None:
+    deleted_calls: list[str] = []
+
+    def _fail_reset(_uri: str) -> None:
+        raise RuntimeError("proxy unavailable")
+
+    def _fake_delete(repo_id: str) -> bool:
+        deleted_calls.append(repo_id)
+        return True
+
+    ok, deleted, errors, err_msg = finalize_block_repos(
+        current_uri="hf://org/wsp-stage-ext-e4-active",
+        starting_uri="hf://org/base",
+        staging_prefix="org/wsp-stage-ext-e4-",
+        tracked_repos={"org/wsp-stage-ext-e4-active", "org/wsp-stage-ext-e4-old"},
+        reset_fn=_fail_reset,
+        delete_fn=_fake_delete,
+    )
+    assert ok is False
+    assert "proxy unavailable" in err_msg
+    assert "org/wsp-stage-ext-e4-active" not in deleted_calls
+    assert deleted == ["org/wsp-stage-ext-e4-old"]
+    assert errors["org/wsp-stage-ext-e4-active"] == "retained_active_rollback_unconfirmed"
+
+
+def test_config_sha256_covers_input_hashes() -> None:
+    base = {
+        "task_name": "circle_packing",
+        "initial_program_sha256": "aaa",
+        "evaluator_sha256": "bbb",
+        "placebo_bank_sha256": "ccc",
+        "stock_baseline_score": 0.371827,
+    }
+    h0 = canonical_config_sha256(base)
+    for k in ("initial_program_sha256", "evaluator_sha256", "placebo_bank_sha256", "stock_baseline_score"):
+        mut = dict(base)
+        mut[k] = "changed" if k != "stock_baseline_score" else 0.50
+        assert canonical_config_sha256(mut) != h0, f"Hash ignored {k}"

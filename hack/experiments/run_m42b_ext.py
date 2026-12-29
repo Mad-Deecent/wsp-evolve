@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -45,7 +46,11 @@ def main() -> int:
     task_dir = Path(os.environ.get("WSP_TASK_DIR", str(HERE / "upstream" / "openevolve" / "circle_packing")))
     init_code = (task_dir / "initial_program.py").read_text(encoding="utf-8")
     eval_src = (task_dir / "evaluator.py").read_text(encoding="utf-8")
-    bank = json.loads(Path(os.environ.get("WSP_PLACEBO_BANK", str(HERE / "placebo_telemetry_bank.json"))).read_text(encoding="utf-8"))
+    bank_bytes = Path(os.environ.get("WSP_PLACEBO_BANK", str(HERE / "placebo_telemetry_bank.json"))).read_bytes()
+    bank = json.loads(bank_bytes.decode("utf-8"))
+    init_sha = hashlib.sha256(init_code.encode("utf-8")).hexdigest()
+    eval_sha = hashlib.sha256(eval_src.encode("utf-8")).hexdigest()
+    bank_sha = hashlib.sha256(bank_bytes).hexdigest()
 
     # Isolate served-model check & HF repo prefix strictly to THIS release/invocation.
     vllm_url = args.vllm_models_url
@@ -83,6 +88,10 @@ def main() -> int:
         "schema": "wsp-m42b-extension/v1",
         "frozen_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "task_name": "circle_packing",
+        "initial_program_sha256": init_sha,
+        "evaluator_sha256": eval_sha,
+        "placebo_bank_sha256": bank_sha,
+        "stock_baseline_score": rpr.STOCK_BASELINE,
         "note": "Strictly separate fresh-seed extension cohort; never mixed silently into frozen M4.2 N=6.",
         "block_wall_s": 1800.0,
         "cadence_s": [360.0, 720.0, 1080.0, 1440.0],
