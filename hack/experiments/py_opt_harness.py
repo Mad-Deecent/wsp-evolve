@@ -546,7 +546,12 @@ def _served_model_ids(models_url: str = VLLM_MODELS_URL) -> list[str]:
         return []
 
 
-def compile_and_upload_recipe(recipe_dict: dict[str, Any], repo_id: str) -> tuple[float, float, str]:
+def compile_and_upload_recipe(
+    recipe_dict: dict[str, Any],
+    repo_id: str,
+    *,
+    on_repo_created: Any = None,
+) -> tuple[float, float, str]:
     """Compile fp16 PEFT delta on CPU (OMP=4), inject base_model_name_or_path, upload private HF repo."""
     from huggingface_hub import HfApi
 
@@ -582,6 +587,8 @@ def compile_and_upload_recipe(recipe_dict: dict[str, Any], repo_id: str) -> tupl
         t1 = time.monotonic()
         api = HfApi()
         api.create_repo(repo_id=repo_id, repo_type="model", private=True, exist_ok=False)
+        if on_repo_created is not None:
+            on_repo_created(repo_id)
         api.upload_folder(repo_id=repo_id, repo_type="model", folder_path=str(out_dir))
         upload_s = round(time.monotonic() - t1, 3)
         return compile_s, upload_s, adapter_sha

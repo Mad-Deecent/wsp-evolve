@@ -238,11 +238,17 @@ def compute_attempt_seed(base_seed: int, attempt_idx: int) -> tuple[int, int]:
 def delete_tracked_staging_repos(
     tracked_repos: set[str],
     delete_fn: Any = safe_delete_hf_repo,
+    *,
+    protected_repos: set[str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
-    """Delete ONLY staging repos explicitly created by this run; surface every failure."""
+    """Delete ONLY staging repos explicitly created by this run and not protected as active."""
+    protected = protected_repos or set()
     deleted: list[str] = []
     errors: dict[str, str] = {}
     for repo_id in sorted(tracked_repos):
+        if repo_id in protected:
+            errors[repo_id] = "retained_active_rollback_unconfirmed"
+            continue
         try:
             ok = delete_fn(repo_id)
             if ok:
@@ -252,6 +258,31 @@ def delete_tracked_staging_repos(
         except Exception as exc:  # noqa: BLE001
             errors[repo_id] = f"{type(exc).__name__}: {exc}"
     return deleted, errors
+
+
+def finalize_block_repos(
+    *,
+    current_uri: str,
+    starting_uri: str,
+    staging_prefix: str,
+    tracked_repos: set[str],
+    reset_fn: Any,
+    delete_fn: Any = safe_delete_hf_repo,
+) -> tuple[bool, list[str], dict[str, str], str]:
+    """Reset active route before deleting staging repos; retain active repo if reset fails."""
+    protected: set[str] = set()
+    rollback_ok = True
+    reset_err = ""
+    if current_uri.startswith(f"hf://{staging_prefix}"):
+        active_repo = current_uri[len("hf://") :]
+        try:
+            reset_fn(starting_uri)
+        except Exception as exc:  # noqa: BLE001
+            rollback_ok = False
+            reset_err = f"{type(exc).__name__}: {exc}"
+            protected.add(active_repo)
+    deleted, errors = delete_tracked_staging_repos(tracked_repos, delete_fn=delete_fn, protected_repos=protected)
+    return rollback_ok, deleted, errors, reset_err
 
 
 def _run_single_block(
@@ -286,7 +317,14 @@ def _run_single_block(
     block_swaps_path = out_dir / f"block_{block_id}_swaps.jsonl"
     block_best_path = out_dir / f"block_{block_id}_best.py"
     block_summary_path = out_dir / f"block_{block_id}_summary.json"
-    expected_cfg_sha = str(prereg.get("config_sha256") or canonical_config_sha256(prereg))
+    computed_cfg_sha = canonical_config_sha256(prereg)
+    stored_cfg_sha = str(prereg.get("config_sha256") or "")
+    if stored_cfg_sha and stored_cfg_sha != computed_cfg_sha:
+        raise RuntimeError(
+            f"Preregistration config_sha256 tampered/stale for {block_id}: "
+            f"stored={stored_cfg_sha!r}, recomputed={computed_cfg_sha!r}"
+        )
+    expected_cfg_sha = computed_cfg_sha
     if block_summary_path.exists():
         existing = json.loads(block_summary_path.read_text(encoding="utf-8"))
         prev_sha = str(existing.get("config_sha256") or "")
@@ -545,9 +583,13 @@ def _run_single_block(
                 budget=budget,
             )
 
-            compile_s, upload_s, cand_sha = compile_and_upload_recipe(cand_recipe, staging_repo)
-            staging_created = True
-            created_staging_repos.add(staging_repo)
+            def _mark_created(repo_id: str) -> None:
+                created_staging_repos.add(repo_id)
+
+            compile_s, upload_s, cand_sha = compile_and_upload_recipe(
+                cand_recipe, staging_repo, on_repo_created=_mark_created
+            )
+            staging_created = staging_repo in created_staging_repos
             budget.steward_compile_s += compile_s + upload_s
 
             t_sw = time.monotonic()
@@ -646,11 +688,33 @@ def _run_single_block(
         except Exception as exc:  # noqa: BLE001
             swap_errors += 1
             print(f"  [{block_id} STEWARD t={tick_idx}] ERROR: {type(exc).__name__}: {exc}", flush=True)
+            rollback_ok = True
+            rollback_err = ""
             try:
                 _admin_post(admin_url, {"route": "role/coding", "uri": current_uri})
-            except Exception:  # noqa: BLE001
-                pass
-            if staging_created and f"hf://{staging_repo}" != current_uri:
+            except Exception as rb_exc:  # noqa: BLE001
+                rollback_ok = False
+                rollback_err = f"{type(rb_exc).__name__}: {rb_exc}"
+            if not rollback_ok:
+                rec = {
+                    "t_s": round(budget.elapsed_s, 2),
+                    "tick_idx": tick_idx,
+                    "arm": arm,
+                    "telemetry_source": tel_source,
+                    "panel_id": panel_id,
+                    "decision": "abort_rollback_failed",
+                    "rollback_confirmed": False,
+                    "rollback_error": rollback_err,
+                    "retained_repo": staging_repo if staging_repo in created_staging_repos else None,
+                    "error": f"{type(exc).__name__}: {exc}"[:300],
+                }
+                swap_records.append(rec)
+                append_jsonl(block_swaps_path, rec)
+                raise RuntimeError(
+                    f"Aborting block {block_id}: rollback to {current_uri} failed ({rollback_err}); "
+                    f"retained potentially active repo {staging_repo}."
+                ) from exc
+            if staging_repo in created_staging_repos and f"hf://{staging_repo}" != current_uri:
                 if safe_delete_hf_repo(staging_repo):
                     created_staging_repos.discard(staging_repo)
                 else:
@@ -662,6 +726,7 @@ def _run_single_block(
                 "telemetry_source": tel_source,
                 "panel_id": panel_id,
                 "decision": "error_recovered",
+                "rollback_confirmed": True,
                 "error": f"{type(exc).__name__}: {exc}"[:300],
             }
             swap_records.append(rec)
@@ -680,9 +745,18 @@ def _run_single_block(
         for fut in futs:
             fut.result()
 
-    if current_uri.startswith(f"hf://{staging_prefix}"):
-        _admin_post(admin_url, {"route": "role/coding", "uri": STARTING_CODING_URI})
-    cleaned_repos, cleanup_errors = delete_tracked_staging_repos(created_staging_repos)
+    rollback_ok, cleaned_repos, cleanup_errors, reset_err = finalize_block_repos(
+        current_uri=current_uri,
+        starting_uri=STARTING_CODING_URI,
+        staging_prefix=staging_prefix,
+        tracked_repos=created_staging_repos,
+        reset_fn=lambda uri: _admin_post(admin_url, {"route": "role/coding", "uri": uri}),
+    )
+    if not rollback_ok:
+        raise RuntimeError(
+            f"Block {block_id} final route reset to {STARTING_CODING_URI} failed ({reset_err}); "
+            f"retained active repo(s): {cleanup_errors}"
+        )
     if cleanup_errors:
         print(f"[BLOCK {block_id} WARN] Staging repo cleanup errors: {cleanup_errors}", flush=True)
 
