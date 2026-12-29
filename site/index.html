@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>One model, two jobs · Weight Space</title>
+<meta name="description" content="A short animation about what happens when one AI model tries two different adapters. Explore the tests and try a recipe change.">
+<style>/* STYLE */</style>
+</head>
+<body>
+<main>
+<!-- VIEWER -->
+<nav id="try" aria-label="Explore the project">
+<a href="#results">The tests</a><a href="#loop">Try the loop</a><a href="#questions">Q&amp;A</a><a href="#findings">Findings</a><a href="#projects">Projects</a>
+<a href="#viewer">↑ Replay</a>
+</nav>
+<section class="part" id="results">
+<small>THE TWO TESTS  /  QWEN3-8B</small>
+<h2>Which cartridge would you pick?</h2>
+<p>For writing Python, I’d try the math cartridge. For deciding when to act, I’d pick the tools cartridge over the math one. Here’s how both compared with plain Qwen.</p>
+<!-- TESTS -->
+<p class="fine">We tested each setup separately. The email is an example. We haven’t shown that routing between these two cartridges improves a team’s results.</p>
+</section>
+<section class="part loop" id="loop">
+<div>
+<small>TRY IT  /  SIMULATION</small>
+<h2>Would you switch?</h2>
+<p>Imagine the assistant keeps running out of space halfway through an answer. The software can spot that pattern, build a slightly different cartridge and test it against the one in use.</p>
+<p>Pick an outcome to replay the last part of the animation.</p>
+<div id="choices">
+<button data-case="reject">It fails the test</button>
+<button data-case="pass">It passes</button>
+<button data-case="rollback">It breaks after switching</button>
+</div>
+</div>
+<aside>
+<h3>What works today</h3>
+<p><a href="https://github.com/Mad-Deecent/evoswarm/pull/2">EvoSwarm</a> can record how long replies take, where they stop and how well they score. The <a href="https://github.com/Mad-Deecent/wsp-evolve/pull/14">steward in wsp-evolve</a> can try a new recipe and ask the proxy to switch versions. The team running it supplies the tests and connects the pieces.</p>
+<h3>What we still need to show</h3>
+<p>The code passed offline tests. Can a team keep getting better on real tasks after we count the time spent trying recipes? That’s still open.</p>
+</aside>
+</section>
+<section class="part" id="questions">
+<h2>Questions</h2>
+<details id="proxy"><summary>Why use a proxy if the server already handles adapters?</summary><article>
+<p>For a fixed setup, you may not need one. <a href="https://docs.vllm.ai/en/latest/features/lora/">vLLM</a> and <a href="https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md">llama.cpp</a> let an app pick an adapter for a request. vLLM can replace adapters while running.</p>
+<p>When recipes change often, the app can keep asking for “programmer.” <a href="https://github.com/Mad-Deecent/wsp-evolve/blob/main/src/wsp_evolve/proxy.py">wsp proxy</a> can build the requested cartridge from saved patterns, find a vLLM server that already has it or switch new requests to a tested replacement while earlier replies finish.</p>
+<p>Ten agents could share one 3 GB model and use ten 35 MB adapters. That’s 3.35 GB of weights compared with 30 GB for ten separate copies. Those are example sizes. Each conversation still needs memory and computing time. The saving comes from sharing the base model. We haven’t measured a speed advantage over vLLM alone.</p>
+</article></details>
+<details id="lora"><summary>Is this different from training a LoRA?</summary><article>
+<p>Both can give you a small adapter called a LoRA. When you train one, examples teach it what to change. When you extract one, you start with a model someone already trained and save part of what changed.</p>
+<p>Full fine-tuning changes the model’s own weights. A cartridge leaves the original alone, so you can take it off again.</p>
+</article></details>
+<details id="skill"><summary>Can it teach my model a new skill?</summary><article>
+<p>Sometimes. If a version trained from the same base spots bugs your copy misses, try extracting that improvement. Test it on fresh code and count both missed bugs and false alarms.</p>
+<p>If none of your models knows your team’s review rules, a recipe can’t reliably teach them. Start with a checklist. If that falls short, train a LoRA on examples of good reviews.</p>
+</article></details>
+<details id="docs"><summary>What about company knowledge?</summary><article>
+<p>“Who’s on call?” needs the current schedule. Look it up with the user’s permissions and show the source. “Write our incident report” needs a format. Give it a template or train on approved examples. A folder of documents alone doesn’t give you a cartridge.</p>
+</article></details>
+<details id="mergekit"><summary>Why not just use MergeKit?</summary><article>
+<table class="choice" aria-label="Recommended starting point by use case">
+<thead><tr><th scope="col">What I want to do</th><th scope="col">Start with</th></tr></thead>
+<tbody>
+<tr><th scope="row">Extract one LoRA from a trained model and its original.</th><td>MergeKit</td></tr>
+<tr><th scope="row">Combine whole models or search for a good mix automatically.</th><td>MergeKit</td></tr>
+<tr><th scope="row">Reuse saved patterns to try many cartridges, varying the mix by layer.</th><td>wsp-evolve</td></tr>
+<tr><th scope="row">Rebuild a cartridge from a shared recipe with a scorecard.</th><td>wsp-evolve</td></tr>
+<tr><th scope="row">Teach a task from examples when I have no suitable trained model.</th><td>Train a LoRA</td></tr>
+</tbody>
+</table>
+<p class="source"><strong>wsp-evolve is still early research software.</strong> Both tools can extract adapters. We haven’t compared them head to head on speed, cost or accuracy.</p>
+<footer><a href="https://github.com/arcee-ai/mergekit#lora-extraction">MergeKit extraction</a> · <a href="https://github.com/arcee-ai/mergekit/blob/main/docs/evolve.md">MergeKit search</a> · <a href="#recipe" >Our three-donor recipe ↓</a></footer>
+
+</article></details>
+<details id="speed"><summary>Is it cheaper? What can go wrong?</summary><article>
+<p>Keeping model files on disk saves download time. Saving the patterns in their differences lets you try another mix without extracting them again. That can make the next build much cheaper than training. You still pay to test every candidate.</p>
+<p>The <a href="https://github.com/Mad-Deecent/wsp-evolve#in-plain-english">project estimates</a> about a minute for a build. One <a href="https://github.com/Mad-Deecent/wsp-quantum/blob/main/phase9/results/phase2_holdout_tournament.json">earlier test</a> took nearly six minutes for 716 replies. We haven’t compared the total cost of reaching the same quality with extraction and training.</p>
+<p>A cartridge needs a compatible original model. A higher score on one task can hide a serious loss on another. Check both before switching.</p>
+</article></details>
+</section>
+<section id="findings" class="part">
+<small>FROM THE REPOSITORY</small>
+<h2>Findings</h2>
+<!-- FINDINGS -->
+</section>
+<!-- PROJECTS -->
+<section class="part" id="more">
+<h2>Earlier experiments</h2>
+<!-- EXPERIMENTS -->
+</section>
+</main>
+<script>/* CODE */</script>
+</body>
+</html>

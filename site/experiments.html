@@ -1,0 +1,398 @@
+<details id="switcher">
+  <summary>Try it · Switch the math cartridge on and off</summary>
+  <article>
+    <h2>Same Qwen, same 50 problems</h2>
+    <p>
+      Switch between two recorded runs. Each check represents one problem solved in four tries or fewer.
+    </p>
+    <div class="switch-demo">
+      <div class="toggle-copy">
+        <label class="power"
+          ><input type="checkbox" role="switch" id="power" /><span>Math cartridge</span></label
+        >
+        <p id="score" aria-live="polite"></p>
+        <p id="explain"></p>
+      </div>
+      <div id="fifty" aria-hidden="true"></div>
+    </div>
+    <p class="fine">
+      This replays the totals from
+      <a
+        href="https://github.com/Mad-Deecent/wsp-quantum/blob/main/phase9/results/slice1_qwen15_simplerl_summary.json"
+        >our experiment</a
+      >. Each run groups the check marks together to make the totals easy to compare. The page runs locally
+      without loading an AI model.
+    </p>
+  </article>
+</details>
+<details id="math">
+  <summary>The math test · What changed with the cartridge?</summary>
+  <article>
+    <h2>What happens if we keep a different part of the update?</h2>
+    <p>
+      We started with two complete models. The original was Qwen2.5-1.5B. The second was SimpleRL-Zoo, a
+      copy of Qwen that had received additional math training. Their weight differences supplied the
+      material for the adapter. For each run, we chose a range of patterns, extracted that range from every
+      targeted matrix and applied the resulting patch to the same base model. Choose a patch to see its
+      recorded results on the same 50 math problems.
+    </p>
+    <label for="band">Patterns kept from each matrix</label>
+    <select id="band">
+      <option value="band_0_4">Top four · 1–4</option>
+      <option value="band_4_16">Next twelve · 5–16</option>
+      <option value="band_16_32">Patterns 17–32</option>
+      <option value="band_32_64">Patterns 33–64</option>
+      <option value="top_16">Top sixteen · 1–16</option>
+    </select>
+    <div id="scores" aria-live="polite">
+      <table>
+        <thead>
+          <tr>
+            <th>Math test</th>
+            <th>Original</th>
+            <th>Patched</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th>Problems solved at least once</th>
+            <td>7 / 50</td>
+            <td></td>
+          </tr>
+          <tr>
+            <th>Correct answers across all tries</th>
+            <td>7 / 200</td>
+            <td></td>
+          </tr>
+          <tr>
+            <th>Replies that hit the length limit</th>
+            <td>77%</td>
+            <td></td>
+          </tr>
+          <tr>
+            <th>Median reply length in tokens</th>
+            <td>4,096</td>
+            <td></td>
+          </tr>
+        </tbody>
+      </table>
+      <p id="take"></p>
+    </div>
+    <p>
+      Each model got four tries per problem. A model that answers one question correctly four times earns
+      four correct answers and one solved problem. The dots summarize each run. They do not track individual
+      questions.
+    </p>
+    <p>
+      <strong>What we learned</strong> · A patch extracted without further training improved measured
+      performance here. The original model often ran out of space or repeated itself. This test alone cannot
+      isolate a general math skill or predict the result on new tasks.
+    </p>
+    <p>
+      The broader test included 50 math, 56 physics and 24 tool-use prompts. Across all 520 attempts, the
+      base got 14 correct, the rank-four patch got 88 and the fully trained donor got 102. The patch
+      recovered 74 of the donor’s 88 extra correct responses, or 84.1% of the gain. The donor reference ran
+      at higher numerical precision (FP32) than the base and patch (BF16). The math panel above compares
+      only BF16 runs.
+    </p>
+    <p>
+      <a
+        href="https://github.com/Mad-Deecent/wsp-quantum/blob/main/phase9/results/slice1_qwen15_simplerl_summary.json"
+        >Recorded results</a
+      >
+      ·
+      <a
+        href="https://github.com/Mad-Deecent/wsp-evolve/blob/main/recipes/qwen2.5-1.5b/simplerl-band0-4/recipe.yaml"
+        >Extraction recipe</a
+      >
+      · <a href="https://github.com/Mad-Deecent/wsp-quantum/blob/main/phase9/README.md">Experiment notes</a>
+    </p>
+  </article>
+</details>
+<details id="recipe">
+  <summary>Can we combine three models in one cartridge?</summary>
+  <article>
+    <h2>How much did each model contribute?</h2>
+    <p>
+      We started with R1-Distill-Qwen-1.5B. Two models trained from it, Nemotron and DLER, supplied the
+      changes in our first 8.85 MB cartridge. We gave each the same weight across all 28 layers.
+    </p>
+    <p>
+      Our 35.27 MB recipe added DeepScaleR, kept more patterns and varied the mix by layer. Move the slider
+      from the first layer to the last. Watch Nemotron fade as DLER gets stronger.
+    </p>
+    <label for="layer">Layer <output id="which" for="layer">1</output> of 28</label>
+    <input id="layer" type="range" min="1" max="28" step="1" value="1" />
+    <div class="ends"><span>First layer</span><span>Last layer</span></div>
+    <div id="strips" aria-live="polite"></div>
+    <p>
+      Think of each row as a volume control. At 1×, the layer keeps that source’s starting level. At 0.5×,
+      it halves it. The recipe sets these levels in advance. Moving the slider visits another part of the
+      model, like flipping to another page of the same book.
+    </p>
+    <p>
+      These numbers show just the layer setting. The
+      <a
+        href="https://github.com/Mad-Deecent/wsp-evolve/blob/main/recipes/r1-distill-qwen-1.5b/oe-tapered-safe-r16/recipe.yaml"
+        >full recipe</a
+      >
+      also sets a starting weight for each source, adjusts different groups of weights and selects which
+      patterns to keep. The numbers needn’t add up to 100%.
+    </p>
+    <h2>What changed on the test?</h2>
+    <p>
+      We set aside 179 prompts across several tasks and sampled four replies per prompt. These scores cover
+      127 math and science problems and 12 tool-use prompts. Of 48 tool calls, the original got 32 right,
+      the smaller cartridge got 27 and the larger one got 36. The separate 50-problem Qwen example counted a
+      problem as solved if any of four tries worked.
+    </p>
+    <table class="compare-recipes" aria-label="Measured accuracy of the original model and each cartridge">
+      <thead>
+        <tr>
+          <th scope="col">Cartridge</th>
+          <th scope="col">Math &amp; science</th>
+          <th scope="col">Tool calls</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <th scope="row">None</th>
+          <td>23.23%</td>
+          <td>66.67%</td>
+        </tr>
+        <tr>
+          <th scope="row">8.85 MB</th>
+          <td>40.75%</td>
+          <td>56.25%</td>
+        </tr>
+        <tr>
+          <th scope="row">35.27 MB</th>
+          <td>40.55%</td>
+          <td>75.00%</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>
+      On math and science problems the model solved, the median response length fell from 2,346 to 2,052.5
+      tokens with the larger cartridge. That’s 12.5% less text by the model’s measure. We changed the size,
+      the mix and the patterns together, so the test can’t tell us which change mattered most.
+    </p>
+    <p>
+      <a href="https://github.com/Mad-Deecent/wsp-quantum/blob/main/phase9/README.md">Full comparison</a> ·
+      <a
+        href="https://github.com/Mad-Deecent/wsp-quantum/blob/main/phase9/results/phase2_holdout_tournament.json"
+        >Raw results</a
+      >
+      ·
+      <a
+        href="https://github.com/Mad-Deecent/wsp-evolve/blob/main/recipes/r1-distill-qwen-1.5b/balanced-seed-r4/recipe.yaml"
+        >Two-donor recipe</a
+      >
+      ·
+      <a
+        href="https://github.com/Mad-Deecent/wsp-evolve/blob/main/recipes/r1-distill-qwen-1.5b/oe-tapered-safe-r16/scorecard.json"
+        >Three-donor scorecard</a
+      >
+    </p>
+  </article>
+</details>
+<details id="scale">
+  <summary>Explore the swarm · What would the savings mean at your volume?</summary>
+  <article>
+    <h2>Should every agent get a different cartridge?</h2>
+    <p>
+      In our three-agent test, the team used less compute when everyone shared the same cartridge. Both
+      teams shared a base model. We changed the mix of cartridges. This experiment measured neither proxy
+      performance nor the cost of serving ten separate models. A context window measures how much text a
+      model can handle at once. Here the model could generate at most 2,048 tokens per call. Each task
+      involved three agents and about five calls in total. The experiment counted the prompts and replies
+      for the entire task.
+    </p>
+    <table>
+      <thead>
+        <tr>
+          <th>Average per task</th>
+          <th>Mixed adapters</th>
+          <th>Shared adapter</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <th>Calls</th>
+          <td>5.27</td>
+          <td>5.08</td>
+        </tr>
+        <tr>
+          <th>Input tokens</th>
+          <td>1,322</td>
+          <td>1,443</td>
+        </tr>
+        <tr>
+          <th>Output tokens</th>
+          <td>9,735</td>
+          <td>8,583</td>
+        </tr>
+        <tr>
+          <th>All tokens</th>
+          <td>11,057</td>
+          <td>10,026</td>
+        </tr>
+        <tr>
+          <th>GPU seconds</th>
+          <td>99.94</td>
+          <td>88.21</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>
+      With the shared adapter, the agents read slightly more text but wrote less. Together they used 9.3%
+      fewer tokens and 11.7% less GPU time per task. The measured difference in accuracy was inconclusive.
+    </p>
+    <h2>Project the same averages</h2>
+    <div class="scale-fields">
+      <label
+        >Team tasks<input id="tasks" type="number" min="1" max="100000000" step="1" value="1000"
+      /></label>
+      <label
+        >Background work (GPU hours)<input id="extra" type="number" min="0" step="any" value="0"
+      /></label>
+    </div>
+    <output id="estimate" for="tasks extra" aria-live="polite"></output>
+    <p class="fine">
+      This projection assumes the same hardware, workload and performance as the experiment. Background work
+      includes the cost of trying recipes, testing candidates and monitoring the rollout. The experiment did
+      not measure these extra costs. “Break-even” here refers only to GPU time.
+    </p>
+    <h2>What did the run establish?</h2>
+    <p>
+      <a href="https://github.com/Mad-Deecent/evoswarm/blob/main/docs/benchmarks/arm_j_summary.json"
+        >EvoSwarm’s Arm J</a
+      >
+      compared three agents using OE-R16 with a team using OE-R16, Nemotron-R16 and Seed-R4. Each
+      configuration ran 30 tasks with two seeds. The shared setup used 601,550 tokens across 305 calls. The
+      mixed setup used 663,419 across 316 calls. The saving of 61,869 tokens divided by 60 tasks gives
+      1,031.15 per task. A different mix could produce a different result.
+    </p>
+  </article>
+</details>
+<details id="align">
+  <summary>Try it yourself · Turn the input and output axes</summary>
+  <article>
+    <h2>Can you make the purple lines disappear?</h2>
+    <p>
+      Both grids describe the same update. Turn each one separately and watch how strongly input 1 affects
+      output 2 and vice versa. At the SVD angles, each input has a single partner.
+    </p>
+    <div class="rig">
+      <canvas
+        id="rig"
+        width="1020"
+        height="812"
+        role="img"
+        aria-label="Two sets of perpendicular axes above a diagram of their connections"
+      ></canvas>
+      <div class="settings">
+        <label
+          >Input grid <output id="inputval" for="ang1"></output
+          ><input id="ang1" type="range" min="-90" max="90" step="1" value="0"
+        /></label>
+        <label
+          >Output grid <output id="outputval" for="ang2"></output
+          ><input id="ang2" type="range" min="-90" max="90" step="1" value="0"
+        /></label>
+        <div class="choices">
+          <button id="solve">Align with SVD</button><button id="reset">Original axes</button>
+        </div>
+        <div id="condition" aria-live="polite"></div>
+        <table aria-label="Update in the current coordinates">
+          <thead>
+            <tr>
+              <th></th>
+              <th>Input 1</th>
+              <th>Input 2</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th>Output 1</th>
+              <td></td>
+              <td></td>
+            </tr>
+            <tr>
+              <th>Output 2</th>
+              <td></td>
+              <td></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <p>
+      The numbers are signed. The line widths show their magnitudes. At alignment, input 1 produces four
+      times the effect of input 2 for the same step size. Keeping only the stronger pair would be a rank-one
+      approximation. That is the first point where we would discard anything.
+    </p>
+  </article>
+</details>
+<details>
+  <summary>How it works &amp; research sources</summary>
+  <article>
+    <h2>What actually turns?</h2>
+    <p>
+      For two compatible checkpoints, first compute <code>ΔW = W_after − W_before</code> for each selected
+      matrix. The layer indices and weights stay in their original order. Then SVD finds two sets of
+      perpendicular unit vectors. The columns of V describe input directions. The columns of U describe
+      output directions. In those coordinates, <code>Uᵀ ΔW V = Σ</code>. Each nonzero entry on the diagonal
+      gives the strength of one matched pair. An axis can be a weighted combination of many original
+      coordinates.
+    </p>
+    <p>
+      SVD stands for singular value decomposition. The two-dimensional example uses +52° on the input side
+      and −27° on the output side. These angles depend on the example. The 90° rule applies to axes
+      <em>within</em> each grid. Higher dimensions can also require reflections. The animation shows a
+      change of coordinates, not a search that physically rotates layers.
+    </p>
+    <h2>What do the clusters mean?</h2>
+    <p>
+      Imagine comparing two copies of a spreadsheet. Subtract matching cells and everything unchanged
+      disappears. The numbers left over tell you where training changed the model. Singular value
+      decomposition (SVD) ranks patterns that can reproduce those changes when added together.
+    </p>
+    <p>
+      The animation uses a synthetic example with four groups of connections. Each line shows the magnitude
+      of a weight, then the magnitude of its change. We move the dots according to their strongest loading
+      among the leading SVD components. That rearrangement only changes the view. Real models can have much
+      more overlapping patterns.
+    </p>
+    <h2>Does the useful part live in one place?</h2>
+    <p>
+      In
+      <a
+        href="https://github.com/Mad-Deecent/wsp-quantum/blob/main/results/stage7_v15_verified_summary_phase8_a1.json"
+        >wsp-quantum’s proof experiment</a
+      >, DeepSeek-Prover V1.5 produced 330 valid proofs in 976 attempts before reinforcement learning and
+      366 after it. The difference of 36 is the reference gain. Keeping the top 16 directions per matrix
+      yielded 360 valid proofs (30 of 36 extra). Removing those directions instead yielded 355 (25 of 36
+      extra). These are separate comparisons against the same baseline. The two groups contain different
+      weight changes but can help with some of the same proofs. Adding the gains would double-count any
+      overlap. The experiment tested whether either part alone could help.
+    </p>
+    <h2>How does the cartridge work?</h2>
+    <p>
+      The
+      <a
+        href="https://github.com/Mad-Deecent/wsp-evolve/blob/main/recipes/r1-distill-qwen-1.5b/oe-tapered-safe-r16/recipe.yaml"
+        >wsp-evolve recipe</a
+      >
+      combines changes from three models based on R1-Distill-Qwen-1.5B. The recipe scales each model’s
+      changes at different depths. A layer is a processing stage inside the model. The recipe stays fixed
+      while the model runs. That earlier experiment used a 35.27 MB adapter. Its
+      <a
+        href="https://github.com/Mad-Deecent/wsp-evolve/blob/main/recipes/r1-distill-qwen-1.5b/oe-tapered-safe-r16/scorecard.json"
+        >scorecard</a
+      >
+      reports a 17.32 percentage point gain over the base on the single-turn micro-STEM metric. The smaller
+      rank-four recipe scored about the same on that metric.
+    </p>
+  </article>
+</details>
