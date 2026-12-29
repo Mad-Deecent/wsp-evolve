@@ -1284,7 +1284,7 @@ def test_live_steward_resumes_step_seq_from_existing_reports(tmp_path: Path) -> 
     assert json.loads(r3.read_text(encoding="utf-8"))["sentinel"] == 3
 
 
-def test_live_steward_initial_step_seq_and_validation(tmp_path: Path) -> None:
+def test_live_steward_initial_step_seq_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     base = _make_sample_recipe()
     v1_dir = _make_dummy_cartridge(tmp_path / "v1", marker="v1")
 
@@ -1315,6 +1315,44 @@ def test_live_steward_initial_step_seq_and_validation(tmp_path: Path) -> None:
     (higher_dir / "canary-0025-accepted.json").write_text("{}", encoding="utf-8")
     steward_higher = _make_steward(higher_dir, initial_step_seq=10)
     assert steward_higher.step({"metrics": ["score_delta"]}).report_path.name == "canary-0026-rejected.json"
+
+    # Explicit initial_step_seq higher than existing files -> max(scanned, initial_step_seq) wins.
+    lower_dir = tmp_path / "reports_lower"
+    lower_dir.mkdir(parents=True, exist_ok=True)
+    (lower_dir / "canary-0010-accepted.json").write_text("{}", encoding="utf-8")
+    steward_lower = _make_steward(lower_dir, initial_step_seq=25)
+    assert steward_lower.step({"metrics": ["score_delta"]}).report_path.name == "canary-0026-rejected.json"
+
+    # Scan failures fail closed during __init__ and never overwrite historical reports.
+    scan_fail_dir = tmp_path / "reports_scan_fail"
+    scan_fail_dir.mkdir(parents=True, exist_ok=True)
+    hist_report = scan_fail_dir / "canary-0001-rejected.json"
+    hist_report.write_text('{"decision": "rejected", "sentinel": 1}\n', encoding="utf-8")
+
+    real_iterdir = Path.iterdir
+    real_is_file = Path.is_file
+
+    def _fail_iterdir(self: Path):
+        if self == scan_fail_dir:
+            raise PermissionError("simulated iterdir failure")
+        return real_iterdir(self)
+
+    def _fail_is_file(self: Path) -> bool:
+        if self == hist_report:
+            raise PermissionError("simulated stat failure")
+        return real_is_file(self)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "iterdir", _fail_iterdir)
+        with pytest.raises(PermissionError, match="iterdir"):
+            _make_steward(scan_fail_dir)
+    assert json.loads(hist_report.read_text(encoding="utf-8"))["sentinel"] == 1
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "is_file", _fail_is_file)
+        with pytest.raises(PermissionError, match="stat"):
+            _make_steward(scan_fail_dir)
+    assert json.loads(hist_report.read_text(encoding="utf-8"))["sentinel"] == 1
 
     # Invalid initial_step_seq values raise ValueError.
     for bad in (-1, True, False, 1.5, "10"):
