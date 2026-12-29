@@ -17,6 +17,7 @@ import itertools
 import json
 import os
 import random
+import secrets
 import sys
 import threading
 import time
@@ -219,21 +220,38 @@ def select_tick_window_stats(
     raise ValueError(f"Unsupported arm: {arm!r}")
 
 
-def _cleanup_block_staging_repos(prefix: str | None = None) -> list[str]:
-    owner = os.environ.get("WSP_HF_OWNER", "btdeviant")
-    prefix = prefix or f"{owner}/wsp-stage-m42-"
-    deleted: list[str] = []
-    try:
-        from huggingface_hub import HfApi
+VOLATILE_PREREG_KEYS = {"frozen_at", "config_sha256", "git_sha"}
 
-        api = HfApi()
-        for m in api.list_models(author=owner):
-            if m.id.startswith(prefix):
-                api.delete_repo(repo_id=m.id, repo_type="model")
-                deleted.append(m.id)
-    except Exception:  # noqa: BLE001
-        pass
-    return deleted
+
+def canonical_config_sha256(prereg: dict[str, Any]) -> str:
+    """Canonical SHA-256 of a preregistration dict excluding volatile timestamps."""
+    filtered = {k: v for k, v in prereg.items() if k not in VOLATILE_PREREG_KEYS}
+    blob = json.dumps(filtered, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def compute_attempt_seed(base_seed: int, attempt_idx: int) -> tuple[int, int]:
+    """Worker-independent deterministic RNG seeds derived strictly from (base_seed, attempt_idx)."""
+    return (base_seed * 10000 + attempt_idx * 17, base_seed + attempt_idx * 31)
+
+
+def delete_tracked_staging_repos(
+    tracked_repos: set[str],
+    delete_fn: Any = safe_delete_hf_repo,
+) -> tuple[list[str], dict[str, str]]:
+    """Delete ONLY staging repos explicitly created by this run; surface every failure."""
+    deleted: list[str] = []
+    errors: dict[str, str] = {}
+    for repo_id in sorted(tracked_repos):
+        try:
+            ok = delete_fn(repo_id)
+            if ok:
+                deleted.append(repo_id)
+            else:
+                errors[repo_id] = "delete_returned_false"
+        except Exception as exc:  # noqa: BLE001
+            errors[repo_id] = f"{type(exc).__name__}: {exc}"
+    return deleted, errors
 
 
 def _run_single_block(
@@ -268,22 +286,31 @@ def _run_single_block(
     block_swaps_path = out_dir / f"block_{block_id}_swaps.jsonl"
     block_best_path = out_dir / f"block_{block_id}_best.py"
     block_summary_path = out_dir / f"block_{block_id}_summary.json"
+    expected_cfg_sha = str(prereg.get("config_sha256") or canonical_config_sha256(prereg))
     if block_summary_path.exists():
-        print(f"[BLOCK {block_id}] Already completed — skipping (resume safe).", flush=True)
-        return json.loads(block_summary_path.read_text(encoding="utf-8"))
+        existing = json.loads(block_summary_path.read_text(encoding="utf-8"))
+        prev_sha = str(existing.get("config_sha256") or "")
+        if prev_sha != expected_cfg_sha:
+            raise RuntimeError(
+                f"Refusing to resume {block_id}: config_sha256 mismatch "
+                f"(summary={prev_sha!r}, expected={expected_cfg_sha!r})"
+            )
+        print(f"[BLOCK {block_id}] Already completed (hash verified) — skipping.", flush=True)
+        return existing
 
-    # Strict boundary reset: clear adapters, verify served models, clean prior staging repos.
+    # Strict boundary reset: clear adapters, verify served models, scope staging repos to this run.
+    run_id = f"r{int(time.time())}-{secrets.token_hex(3)}"
+    created_staging_repos: set[str] = set()
     print(
         f"\n=== BLOCK {block_id} | arm={arm} | pair={pair_idx} (order={entry['pair_order']} pos={entry['within_pair_pos']}) "
-        f"| placebo_src={placebo_source} | seed={base_seed} | budget={wall_budget_s:.0f}s ===",
+        f"| placebo_src={placebo_source} | seed={base_seed} | budget={wall_budget_s:.0f}s | run_id={run_id} ===",
         flush=True,
     )
     _admin_post(admin_url, {"route": "role/coding", "uri": STARTING_CODING_URI})
     _admin_post(admin_url, {"route": "role/orch", "uri": STARTING_ORCH_URI})
     staging_prefix = staging_prefix or f"{os.environ.get('WSP_HF_OWNER', 'btdeviant')}/wsp-stage-m42-"
-    cleaned = _cleanup_block_staging_repos(prefix=staging_prefix)
     served = _served_model_ids()
-    print(f"[BLOCK {block_id}] Reset OK; served={served}; cleaned={cleaned}", flush=True)
+    print(f"[BLOCK {block_id}] Reset OK; served={served}; staging_prefix={staging_prefix}{run_id}-", flush=True)
 
     budget = BudgetLedger(wall_budget_s=wall_budget_s)
     state_lock = threading.Lock()
@@ -367,7 +394,8 @@ def _run_single_block(
                 with state_lock:
                     attempt_counter += 1
                     my_idx = attempt_counter
-                    pick_rng = random.Random(base_seed * 10000 + my_idx * 17 + wid)
+                    pick_seed, llm_seed = compute_attempt_seed(base_seed, my_idx)
+                    pick_rng = random.Random(pick_seed)
                     cur_score, cur_code = select_archive_parent(top_archive, pick_rng, best_prob=0.70)
                     cur_err = last_error
                     cur_ledger = list(ledger_lines)
@@ -388,7 +416,7 @@ def _run_single_block(
                     max_tokens=max_tokens,
                     tools=[SUBMIT_PY_TOOL],
                     temperature=0.65,
-                    seed=base_seed + my_idx * 31 + wid,
+                    seed=llm_seed,
                     enable_thinking=enable_thinking,
                     timeout_s=240.0,
                 )
@@ -497,7 +525,7 @@ def _run_single_block(
         panel_id = (pair_idx + tick_idx) % 6
         swaps_attempted += 1
         t_tick0 = time.monotonic()
-        staging_repo = f"{staging_prefix}{block_id.lower()}-t{tick_idx}"
+        staging_repo = f"{staging_prefix}{run_id}-{block_id.lower()}-t{tick_idx}"
         staging_created = False
         _wait_workers_idle()
         try:
@@ -519,6 +547,7 @@ def _run_single_block(
 
             compile_s, upload_s, cand_sha = compile_and_upload_recipe(cand_recipe, staging_repo)
             staging_created = True
+            created_staging_repos.add(staging_repo)
             budget.steward_compile_s += compile_s + upload_s
 
             t_sw = time.monotonic()
@@ -550,7 +579,12 @@ def _run_single_block(
                 incumbent_cache.put(panel_id, current_sha, [CanaryTaskScore(**d) for d in outcome.challenger_tasks])
                 decision = "accepted"
                 if prev_uri.startswith(f"hf://{staging_prefix}"):
-                    safe_delete_hf_repo(prev_uri[len("hf://") :])
+                    prev_repo = prev_uri[len("hf://") :]
+                    if prev_repo in created_staging_repos:
+                        if safe_delete_hf_repo(prev_repo):
+                            created_staging_repos.discard(prev_repo)
+                        else:
+                            print(f"  [{block_id} WARN] Failed to delete superseded staging repo {prev_repo}", flush=True)
             else:
                 swaps_rejected += 1
                 t_rb = time.monotonic()
@@ -558,7 +592,10 @@ def _run_single_block(
                 rb_s = round(time.monotonic() - t_rb, 3)
                 budget.steward_rollback_s += rb_s
                 if staging_created:
-                    safe_delete_hf_repo(staging_repo)
+                    if safe_delete_hf_repo(staging_repo):
+                        created_staging_repos.discard(staging_repo)
+                    else:
+                        print(f"  [{block_id} WARN] Failed to delete rejected staging repo {staging_repo}", flush=True)
                     staging_created = False
                 decision = "rejected_rolled_back"
 
@@ -614,7 +651,10 @@ def _run_single_block(
             except Exception:  # noqa: BLE001
                 pass
             if staging_created and f"hf://{staging_repo}" != current_uri:
-                safe_delete_hf_repo(staging_repo)
+                if safe_delete_hf_repo(staging_repo):
+                    created_staging_repos.discard(staging_repo)
+                else:
+                    print(f"  [{block_id} WARN] Failed to delete errored staging repo {staging_repo}", flush=True)
             rec = {
                 "t_s": round(budget.elapsed_s, 2),
                 "tick_idx": tick_idx,
@@ -642,7 +682,9 @@ def _run_single_block(
 
     if current_uri.startswith(f"hf://{staging_prefix}"):
         _admin_post(admin_url, {"route": "role/coding", "uri": STARTING_CODING_URI})
-        safe_delete_hf_repo(current_uri[len("hf://") :])
+    cleaned_repos, cleanup_errors = delete_tracked_staging_repos(created_staging_repos)
+    if cleanup_errors:
+        print(f"[BLOCK {block_id} WARN] Staging repo cleanup errors: {cleanup_errors}", flush=True)
 
     curve = compute_incumbent_curve_metrics(
         score_events,
@@ -652,6 +694,10 @@ def _run_single_block(
     )
     summary = {
         "block_id": block_id,
+        "run_id": run_id,
+        "config_sha256": expected_cfg_sha,
+        "staging_repos_deleted": cleaned_repos,
+        "staging_cleanup_errors": cleanup_errors,
         "arm": arm,
         "pair_idx": pair_idx,
         "within_pair_pos": int(entry["within_pair_pos"]),

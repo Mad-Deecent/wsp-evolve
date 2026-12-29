@@ -798,9 +798,9 @@ class IncumbentCanaryCache:
 
 def verify_bank_live(out_path: Path | None = None) -> dict:
     """Verify all 24 reference solutions score 2/2 and all 24 starters score < 2 in c-sandbox-v1."""
-    pilot_dir = Path(__file__).resolve().parent.parent / "m2_2_multiturn_pilot"
-    if str(pilot_dir) not in sys.path:
-        sys.path.insert(0, str(pilot_dir))
+    here = Path(__file__).resolve().parent
+    if str(here) not in sys.path:
+        sys.path.insert(0, str(here))
     from sandbox_client import CSandboxSession
 
     t0 = time.monotonic()

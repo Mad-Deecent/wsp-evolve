@@ -699,9 +699,8 @@ def run_pilot(args: argparse.Namespace) -> int:
     micro_profile_c = Path(args.micro_profile_c).read_text(encoding="utf-8")
     query_c = Path(args.query_c).read_text(encoding="utf-8")
 
-    pilot_dir = Path(__file__).resolve().parent.parent / "m2_2_multiturn_pilot"
-    if str(pilot_dir) not in sys.path:
-        sys.path.insert(0, str(pilot_dir))
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
     from sandbox_client import CSandboxSession
 
     out_dir = Path(args.out_dir)
