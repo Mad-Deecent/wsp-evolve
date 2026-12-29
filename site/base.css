@@ -1168,8 +1168,41 @@ summary {
 #primer-animation #loop {
   margin-top: 18px;
 }
+.takeaway-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 18px;
+  margin-top: 20px;
+}
+.takeaway-card {
+  background: #0f172a;
+  border: 1px solid #2b3954;
+  border-radius: 10px;
+  padding: 20px 22px;
+}
+.takeaway-good {
+  border-top: 3px solid #10b981;
+}
+.takeaway-warn {
+  border-top: 3px solid #f59e0b;
+}
+.takeaway-next {
+  border-top: 3px solid #60a5fa;
+}
+.takeaway-card h3 {
+  margin: 6px 0 8px;
+  font-size: 19px;
+  color: #f4f7fc;
+}
+.takeaway-card p {
+  font-size: 15px;
+  margin: 0;
+  color: #c0cddd;
+  line-height: 1.52;
+}
 @media (max-width: 900px) {
-  .steps-grid {
+  .steps-grid,
+  .takeaway-grid {
     grid-template-columns: 1fr;
   }
   .stats-strip {

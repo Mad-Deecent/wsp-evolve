@@ -90,16 +90,61 @@ class SiteTest(unittest.TestCase):
         html = build.render()
         # Exactly one H1, owning the plain-English hero headline (viewer H1 demoted).
         self.assertEqual(html.count("<h1"), 1)
-        self.assertIn("<h1>Can a small AI upgrade its own brain while solving a hard puzzle?</h1>", html)
+        self.assertIn("<h1>Can an 8B AI upgrade itself mid-problem&mdash;without retraining?</h1>", html)
         viewer_src = (build.SITE / "viewer.html").read_text(encoding="utf-8")
         self.assertNotIn("<h1", viewer_src)
 
-        # Hero appears strictly before the collapsed animation primer & viewer.
-        self.assertLess(html.index('id="hero"'), html.index('id="viewer"'))
-        self.assertLess(html.index('id="how-it-works"'), html.index('id="m3-results"'))
-        self.assertLess(html.index('id="m3-results"'), html.index('id="go-deeper"'))
+        # Clean outsider-facing section order, strictly before collapsed animation primer.
+        self.assertLess(html.index('id="hero"'), html.index('id="how-it-works"'))
+        self.assertLess(html.index('id="how-it-works"'), html.index('id="literature"'))
+        self.assertLess(html.index('id="literature"'), html.index('id="findings-summary"'))
+        self.assertLess(html.index('id="findings-summary"'), html.index('id="go-deeper"'))
+        self.assertLess(html.index('id="go-deeper"'), html.index('id="viewer"'))
 
-        # Exact M3 values, swap accounting, and explicit exploratory caveats.
+        # Visible main flow (outside any <details>, including nested <details>) has zero insider jargon.
+        class VisibleOutsideDetails(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.in_main = False
+                self.details_depth = 0
+                self.chunks = []
+
+            def handle_starttag(self, tag, attrs):
+                if tag == "main":
+                    self.in_main = True
+                elif self.in_main and tag == "details":
+                    self.details_depth += 1
+
+            def handle_endtag(self, tag):
+                if tag == "main":
+                    self.in_main = False
+                elif self.in_main and tag == "details" and self.details_depth > 0:
+                    self.details_depth -= 1
+
+            def handle_data(self, data):
+                if self.in_main and self.details_depth == 0:
+                    self.chunks.append(data)
+
+        vp = VisibleOutsideDetails()
+        vp.feed(html)
+        visible_text = " ".join(vp.chunks)
+        for insider in (
+            "Arm A",
+            "Arm B",
+            "Arm C",
+            "M3",
+            "M4",
+            "Stage-2",
+            "Latin-square",
+            "seed 33000",
+            "76 live swap operations",
+            "sign-test",
+            "p = 0.25",
+            "AUC",
+        ):
+            self.assertNotIn(insider, visible_text, f"Insider term {insider!r} leaked above <details>")
+
+        # Full rigorous metrics, accounting, and caveats stay preserved inside #study-details.
         for token in (
             "0.829",
             "0.706",
@@ -130,9 +175,9 @@ class SiteTest(unittest.TestCase):
         self.assertIn("let playing = false", player_js)
         self.assertIn("viewerVisible()", player_js)
         self.assertIn("openAncestors(", player_js)
-        self.assertIn('el("m3-results-heading")', player_js)
-        self.assertIn('aria-controls="m3-results"', html)
-        self.assertIn('id="m3-results-heading" tabindex="-1"', html)
+        self.assertIn('el("findings-summary-heading")', player_js)
+        self.assertIn('aria-controls="findings-summary"', html)
+        self.assertIn('id="findings-summary-heading" tabindex="-1"', html)
         # Hero chart stays legible on narrow mobile viewports via scroll container + min-width.
         self.assertIn('class="hero-chart-scroll"', html)
         self.assertIn("min-width: 720px", html)

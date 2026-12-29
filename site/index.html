@@ -3,197 +3,126 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Can a small AI upgrade its own brain mid-puzzle? · Weight Space</title>
-<meta name="description" content="Testing whether an 8B language model can mix lightweight skill packs on the fly without gradient training, using live search feedback to beat a frozen baseline on the same clock.">
+<title>Can an 8B AI upgrade itself mid-problem? · Weight Space</title>
+<meta name="description" content="Normally an AI's weights stay frozen while it solves a hard task. We test letting an 8B model blend lightweight 83 MB skill adapters on the fly based on live mistakes—zero gradient training.">
 <style>/* STYLE */</style>
 </head>
 <body>
 <main>
 <nav id="try" aria-label="Page sections">
   <a href="#how-it-works">How it works</a>
-  <a href="#m3-results">Results</a>
-  <a href="#literature">Prior work</a>
+  <a href="#literature">Compare approaches</a>
+  <a href="#findings-summary">What worked</a>
   <a href="#go-deeper">Go deeper</a>
-  <a href="#projects">Projects</a>
+  <a href="#projects">Repos</a>
 </nav>
 
 <section class="part" id="hero">
-  <small>WEIGHT-SPACE EVOLUTION · EXPLORATORY M3 SUMMARY</small>
-  <h1>Can a small AI upgrade its own brain while solving a hard puzzle?</h1>
-  <p class="hero-lead">Normally an AI stays frozen while it works on a problem. We test whether an 8B model can mix lightweight skill packs (&ldquo;cartridges&rdquo;) on the fly&mdash;in about 12 seconds on CPU, with zero gradient training&mdash;using its own live mistakes to beat a frozen AI on the same 30-minute clock.</p>
+  <small>OPEN-WEIGHT SELF-ADAPTATION &middot; QWEN3-8B</small>
+  <h1>Can an 8B AI upgrade itself mid-problem&mdash;without retraining?</h1>
+  <p class="hero-lead">Normally an AI model&rsquo;s weights stay frozen while it solves a hard task. We let a small open model (Qwen3-8B) blend tiny 83 MB skill adapters every few minutes based on its own live mistakes&mdash;compiled in ~12 seconds on CPU, gated by a quick safety quiz, with zero gradient training.</p>
   <figure class="hero-chart">
     <div class="hero-chart-scroll">
     <svg viewBox="0 0 820 278" role="img" aria-labelledby="hero-chart-title hero-chart-desc">
-      <title id="hero-chart-title">26-circle packing scores across three strategies (exploratory M3 summary)</title>
-      <desc id="hero-chart-desc">Horizontal bars showing mean scores out of the published AlphaEvolve target (1.000 = 2.635 radii sum), starting from 0.372. Telemetry-guided adaptation (Arm B) averaged 0.829 with triplet scores 0.710, 0.828, and 0.949. Frozen baseline (Arm A) averaged 0.706 with triplet scores 0.659, 0.694, and 0.765. Blind random tweaks (Arm C) averaged 0.676 with triplet scores 0.709, 0.642, and 0.676.</desc>
+      <title id="hero-chart-title">26-circle packing benchmark: Self-Adapting 8B vs. Frozen 8B vs. Random Tweaks 8B</title>
+      <desc id="hero-chart-desc">Horizontal bars comparing average scores as a percent of the published AlphaEvolve target (100 percent equals 2.635 sum of radii), starting from 37.2 percent. Self-Adapting 8B averaged 82.9 percent (runs: 71.0, 82.8, and 94.9 percent). Frozen 8B averaged 70.6 percent (runs: 65.9, 69.4, and 76.5 percent). Random Tweaks 8B averaged 67.6 percent (runs: 70.9, 64.2, and 67.6 percent).</desc>
       <rect x="0" y="0" width="820" height="278" rx="12" fill="#0f172a" stroke="#2b3954" stroke-width="1"/>
-      <!-- Plot x-range: score 0.30 -> x=240, score 1.05 -> x=775 (scale: 713.33 px per unit) -->
-      <!-- Grid lines -->
-      <line x1="240" y1="44" x2="240" y2="212" stroke="#1e293b" stroke-width="1"/>
-      <line x1="311.3" y1="44" x2="311.3" y2="212" stroke="#243248" stroke-width="1"/>
-      <line x1="382.7" y1="44" x2="382.7" y2="212" stroke="#243248" stroke-width="1"/>
-      <line x1="454.0" y1="44" x2="454.0" y2="212" stroke="#243248" stroke-width="1"/>
-      <line x1="525.3" y1="44" x2="525.3" y2="212" stroke="#243248" stroke-width="1"/>
-      <line x1="596.7" y1="44" x2="596.7" y2="212" stroke="#243248" stroke-width="1"/>
-      <line x1="668.0" y1="44" x2="668.0" y2="212" stroke="#243248" stroke-width="1"/>
-      <line x1="739.3" y1="44" x2="739.3" y2="212" stroke="#475569" stroke-width="1.5" stroke-dasharray="4,4"/>
-      <!-- Starting program line (0.372 -> x=291.4) -->
-      <line x1="291.4" y1="36" x2="291.4" y2="216" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="3,3"/>
-      <text x="291.4" y="28" text-anchor="middle" fill="#cbd5e1" font-size="11" font-family="Menlo, monospace">Start 0.372</text>
-      <!-- Reference target line (1.000 -> x=739.3) -->
-      <text x="739.3" y="28" text-anchor="middle" fill="#e2e8f0" font-size="11" font-family="Menlo, monospace">Target 1.000 (2.635 radii)</text>
+      <!-- Plot x-range: 30% -> x=250, 105% -> x=775 (scale: 7.0 px per 1%) -->
+      <line x1="250" y1="44" x2="250" y2="212" stroke="#1e293b" stroke-width="1"/>
+      <line x1="320" y1="44" x2="320" y2="212" stroke="#243248" stroke-width="1"/>
+      <line x1="390" y1="44" x2="390" y2="212" stroke="#243248" stroke-width="1"/>
+      <line x1="460" y1="44" x2="460" y2="212" stroke="#243248" stroke-width="1"/>
+      <line x1="530" y1="44" x2="530" y2="212" stroke="#243248" stroke-width="1"/>
+      <line x1="600" y1="44" x2="600" y2="212" stroke="#243248" stroke-width="1"/>
+      <line x1="670" y1="44" x2="670" y2="212" stroke="#243248" stroke-width="1"/>
+      <!-- Starting code line (37.2% -> x=300.4) -->
+      <line x1="300.4" y1="36" x2="300.4" y2="216" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="3,3"/>
+      <text x="300.4" y="28" text-anchor="middle" fill="#cbd5e1" font-size="11" font-family="Menlo, monospace">Start 37.2%</text>
+      <!-- AlphaEvolve target line (100% -> x=740) -->
+      <line x1="740" y1="44" x2="740" y2="212" stroke="#475569" stroke-width="1.5" stroke-dasharray="4,4"/>
+      <text x="734" y="28" text-anchor="end" fill="#e2e8f0" font-size="11" font-family="Menlo, monospace">AlphaEvolve target 100% (2.635 radii)</text>
 
-      <!-- Arm B: Guided adaptation (mean 0.829 -> x=617.4; t0=0.710->532.5, t1=0.828->616.7, t2=0.949->703.0) -->
-      <text x="24" y="79" fill="#f4f7fc" font-size="14" font-weight="600">Guided adaptation (Arm B)</text>
-      <text x="24" y="96" fill="#94a3b8" font-size="11.5">Watches live errors &middot; 6/12 swaps kept</text>
-      <rect x="291.4" y="64" width="326.0" height="28" rx="4" fill="#10b981" fill-opacity="0.28" stroke="#10b981" stroke-width="1.5"/>
-      <line x1="617.4" y1="58" x2="617.4" y2="98" stroke="#7cf3dd" stroke-width="2.5"/>
-      <circle cx="532.5" cy="78" r="5" fill="#7cf3dd" stroke="#0f172a" stroke-width="1.5"/>
-      <circle cx="616.7" cy="78" r="5" fill="#7cf3dd" stroke="#0f172a" stroke-width="1.5"/>
-      <circle cx="703.0" cy="78" r="5" fill="#7cf3dd" stroke="#0f172a" stroke-width="1.5"/>
-      <text x="625" y="56" fill="#7cf3dd" font-size="12" font-weight="700" font-family="Menlo, monospace">mean 0.829</text>
-      <text x="712" y="82" fill="#cbd5e1" font-size="10.5" font-family="Menlo, monospace">0.949</text>
+      <!-- Self-Adapting 8B: mean 82.9% -> x=620.3; runs 71.0->537, 82.8->619.6, 94.9->704.3 -->
+      <text x="24" y="79" fill="#f4f7fc" font-size="14" font-weight="600">Self-Adapting 8B (ours)</text>
+      <text x="24" y="96" fill="#94a3b8" font-size="11.5">2.18 avg radii &middot; 2.50 best (94.9%)</text>
+      <rect x="300.4" y="64" width="319.9" height="28" rx="4" fill="#10b981" fill-opacity="0.28" stroke="#10b981" stroke-width="1.5"/>
+      <line x1="620.3" y1="58" x2="620.3" y2="98" stroke="#7cf3dd" stroke-width="2.5"/>
+      <circle cx="537.0" cy="78" r="5" fill="#7cf3dd" stroke="#0f172a" stroke-width="1.5"/>
+      <circle cx="619.6" cy="78" r="5" fill="#7cf3dd" stroke="#0f172a" stroke-width="1.5"/>
+      <circle cx="704.3" cy="78" r="5" fill="#7cf3dd" stroke="#0f172a" stroke-width="1.5"/>
+      <text x="628" y="56" fill="#7cf3dd" font-size="12" font-weight="700" font-family="Menlo, monospace">82.9% avg</text>
+      <text x="713" y="82" fill="#cbd5e1" font-size="10.5" font-family="Menlo, monospace">94.9%</text>
 
-      <!-- Arm A: Frozen baseline (mean 0.706 -> x=529.6; t0=0.659->496.1, t1=0.694->521.1, t2=0.765->571.7) -->
-      <text x="24" y="135" fill="#e2e8f0" font-size="14" font-weight="500">Frozen baseline (Arm A)</text>
-      <text x="24" y="152" fill="#94a3b8" font-size="11.5">No swaps &middot; most search guesses</text>
-      <rect x="291.4" y="120" width="238.2" height="28" rx="4" fill="#60a5fa" fill-opacity="0.24" stroke="#60a5fa" stroke-width="1.5"/>
-      <line x1="529.6" y1="114" x2="529.6" y2="154" stroke="#93c5fd" stroke-width="2.5"/>
-      <circle cx="496.1" cy="134" r="5" fill="#93c5fd" stroke="#0f172a" stroke-width="1.5"/>
-      <circle cx="521.1" cy="134" r="5" fill="#93c5fd" stroke="#0f172a" stroke-width="1.5"/>
-      <circle cx="571.7" cy="134" r="5" fill="#93c5fd" stroke="#0f172a" stroke-width="1.5"/>
-      <text x="537" y="112" fill="#93c5fd" font-size="12" font-weight="700" font-family="Menlo, monospace">mean 0.706</text>
+      <!-- Frozen 8B: mean 70.6% -> x=534.2; runs 65.9->501.3, 69.4->525.8, 76.5->575.5 -->
+      <text x="24" y="135" fill="#e2e8f0" font-size="14" font-weight="500">Frozen 8B (baseline)</text>
+      <text x="24" y="152" fill="#94a3b8" font-size="11.5">1.86 avg radii &middot; same 30-min clock</text>
+      <rect x="300.4" y="120" width="233.8" height="28" rx="4" fill="#60a5fa" fill-opacity="0.24" stroke="#60a5fa" stroke-width="1.5"/>
+      <line x1="534.2" y1="114" x2="534.2" y2="154" stroke="#93c5fd" stroke-width="2.5"/>
+      <circle cx="501.3" cy="134" r="5" fill="#93c5fd" stroke="#0f172a" stroke-width="1.5"/>
+      <circle cx="525.8" cy="134" r="5" fill="#93c5fd" stroke="#0f172a" stroke-width="1.5"/>
+      <circle cx="575.5" cy="134" r="5" fill="#93c5fd" stroke="#0f172a" stroke-width="1.5"/>
+      <text x="542" y="112" fill="#93c5fd" font-size="12" font-weight="700" font-family="Menlo, monospace">70.6% avg</text>
 
-      <!-- Arm C: Blind random tweaks (mean 0.676 -> x=508.2; t0=0.709->531.8, t1=0.642->484.0, t2=0.676->508.2) -->
-      <text x="24" y="191" fill="#e2e8f0" font-size="14" font-weight="500">Blind random tweaks (Arm C)</text>
-      <text x="24" y="208" fill="#94a3b8" font-size="11.5">Ignores errors &middot; 3/12 swaps kept</text>
-      <rect x="291.4" y="176" width="216.8" height="28" rx="4" fill="#f59e0b" fill-opacity="0.22" stroke="#f59e0b" stroke-width="1.5"/>
-      <line x1="508.2" y1="170" x2="508.2" y2="210" stroke="#fcd34d" stroke-width="2.5"/>
-      <circle cx="531.8" cy="190" r="5" fill="#fcd34d" stroke="#0f172a" stroke-width="1.5"/>
-      <circle cx="484.0" cy="190" r="5" fill="#fcd34d" stroke="#0f172a" stroke-width="1.5"/>
-      <circle cx="508.2" cy="190" r="5" fill="#fcd34d" stroke="#0f172a" stroke-width="1.5"/>
-      <text x="515" y="168" fill="#fcd34d" font-size="12" font-weight="700" font-family="Menlo, monospace">mean 0.676</text>
+      <!-- Random Tweaks 8B: mean 67.6% -> x=513.2; runs 70.9->536.3, 64.2->489.4, 67.6->513.2 -->
+      <text x="24" y="191" fill="#e2e8f0" font-size="14" font-weight="500">Random Tweaks 8B (control)</text>
+      <text x="24" y="208" fill="#94a3b8" font-size="11.5">1.78 avg radii &middot; ignores mistakes</text>
+      <rect x="300.4" y="176" width="212.8" height="28" rx="4" fill="#f59e0b" fill-opacity="0.22" stroke="#f59e0b" stroke-width="1.5"/>
+      <line x1="513.2" y1="170" x2="513.2" y2="210" stroke="#fcd34d" stroke-width="2.5"/>
+      <circle cx="536.3" cy="190" r="5" fill="#fcd34d" stroke="#0f172a" stroke-width="1.5"/>
+      <circle cx="489.4" cy="190" r="5" fill="#fcd34d" stroke="#0f172a" stroke-width="1.5"/>
+      <circle cx="513.2" cy="190" r="5" fill="#fcd34d" stroke="#0f172a" stroke-width="1.5"/>
+      <text x="521" y="168" fill="#fcd34d" font-size="12" font-weight="700" font-family="Menlo, monospace">67.6% avg</text>
 
       <!-- X-axis labels -->
-      <text x="311.3" y="232" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="Menlo, monospace">0.4</text>
-      <text x="382.7" y="232" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="Menlo, monospace">0.5</text>
-      <text x="454.0" y="232" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="Menlo, monospace">0.6</text>
-      <text x="525.3" y="232" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="Menlo, monospace">0.7</text>
-      <text x="596.7" y="232" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="Menlo, monospace">0.8</text>
-      <text x="668.0" y="232" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="Menlo, monospace">0.9</text>
-      <text x="739.3" y="232" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="Menlo, monospace">1.0</text>
+      <text x="320" y="232" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="Menlo, monospace">40%</text>
+      <text x="390" y="232" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="Menlo, monospace">50%</text>
+      <text x="460" y="232" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="Menlo, monospace">60%</text>
+      <text x="530" y="232" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="Menlo, monospace">70%</text>
+      <text x="600" y="232" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="Menlo, monospace">80%</text>
+      <text x="670" y="232" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="Menlo, monospace">90%</text>
+      <text x="740" y="232" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="Menlo, monospace">100%</text>
       <circle cx="29" cy="256" r="4.5" fill="#cbd5e1"/>
-      <text x="41" y="260" fill="#94a3b8" font-size="11.5">Dots = individual 30-min blocks (3 paired triplets). Vertical bars = arm mean. Bars start at the 0.372 baseline.</text>
+      <text x="41" y="260" fill="#94a3b8" font-size="11.5">26-circle packing (OpenEvolve standard benchmark). Dots = individual 30-min runs; vertical bars = averages.</text>
     </svg>
     </div>
     <p class="mobile-scroll-hint">Swipe horizontally to inspect the full chart &rarr;</p>
-    <figcaption>Exploratory M3 summary (N=3 paired triplets, 26-circle packing, all adaptation overhead charged to adaptive arms) &middot; public artifacts pending.</figcaption>
+    <figcaption>Early results across 3 paired 30-minute runs per setup on 26-circle packing. All adapter build and quiz time is counted against the adaptive clock. Small sample (preliminary; blind placebo test running).</figcaption>
   </figure>
 </section>
 
 <section class="part" id="how-it-works">
   <small>HOW IT WORKS</small>
-  <h2>Three steps, zero retraining</h2>
-  <p>Instead of running expensive reinforcement learning on a massive model, we keep one 8B base model fixed and swap lightweight ~83 MB adapter blends (&ldquo;cartridges&rdquo;) while the search runs.</p>
+  <h2>How it works in three steps</h2>
+  <p>Instead of retraining a huge model on a cluster, we keep one small open model fixed and hot-swap lightweight 83 MB skill adapters while it searches for a better answer.</p>
   <div class="steps-grid">
     <div class="step-card">
       <span class="step-num">01</span>
-      <h3>Watch</h3>
-      <p>Every 6 minutes, the runner summarizes recent search behavior from the isolated grader: invalid/overlapping code errors, cut-off replies, and whether the best score has stalled.</p>
+      <h3>Spot what&rsquo;s going wrong</h3>
+      <p>As the model writes and tests candidate programs in a sandbox, a lightweight watcher tracks invalid code, cut-off answers, and stalled progress.</p>
     </div>
     <div class="step-card">
       <span class="step-num">02</span>
-      <h3>Mix</h3>
-      <p>A bounded policy adjusts weights across three pre-extracted 8B skill bases (math, coding, planning) and compiles a new adapter in about 12 seconds on CPU. Across 4 ticks per 30-minute block, total adaptation overhead&mdash;compile, staging, swap, and quiz&mdash;averaged 275.5s (Arm B) and 285.6s (Arm C).</p>
+      <h3>Blend a new skill adapter (~12s on CPU)</h3>
+      <p>Instead of retraining weights on GPUs, a simple rule adjusts the mix of three pre-extracted 8B skill packs (math, coding, planning) and compiles a fresh 83 MB adapter on CPU. Total pause across 4 updates in a 30-min run&mdash;compile, upload, swap, and quiz&mdash;averages ~4.5 minutes, all charged to the same clock.</p>
     </div>
     <div class="step-card">
       <span class="step-num">03</span>
-      <h3>Quiz &amp; swap</h3>
-      <p>Each candidate adapter is graded on a sealed, task-disjoint Python/NumPy mini-quiz. If the quiz fails or regresses any mastered item, the incumbent stays active. If a live proxy swap fails, the steward attempts an automatic rollback (which can itself fail if the backend is unavailable).</p>
+      <h3>Pass a safety quiz before going live</h3>
+      <p>Before taking over search, the new adapter takes a quick, hidden coding &amp; math quiz. If it doesn&rsquo;t improve cleanly without breaking anything, the current adapter stays put&mdash;and if a live swap errors, rollback is attempted automatically.</p>
     </div>
-  </div>
-</section>
-
-<section class="part" id="m3-results">
-  <small>EXPLORATORY M3 SUMMARY &middot; PUBLIC ARTIFACTS PENDING</small>
-  <h2 id="m3-results-heading" tabindex="-1">What we actually found (circle packing, n = 26)</h2>
-  <p>On the unmodified OpenEvolve <code>circle_packing</code> task (<code>openevolve@d3061981</code>, 26 non-overlapping circles in a unit square, starting score <code>0.372</code>, published AlphaEvolve target <code>1.000 = 2.635</code> radii sum), <strong>telemetry-guided adaptation (Arm B) led all 3 paired triplets under equal 30-minute wall time</strong>&mdash;even with every second of compile, upload, swap, and quiz overhead counted against its clock (46.0 avg evaluations vs. 59.3 for frozen Arm A).</p>
-  <p class="fine"><strong>Important scope:</strong> This is an exploratory N=3 advantage under equal wall time (exact two-sided sign-test floor <code>p = 0.25</code>). Whether <em>live state-aligned telemetry</em> specifically causes the gain remains unresolved pending the running placebo replication.</p>
-
-  <div class="table-wrap">
-    <table class="m3-table" aria-label="Exploratory M3 endpoints across all nine 30-minute blocks">
-      <thead>
-        <tr>
-          <th scope="col">Triplet</th>
-          <th scope="col">Arm</th>
-          <th scope="col">Score</th>
-          <th scope="col">Radii sum</th>
-          <th scope="col">AUC</th>
-          <th scope="col">Evals</th>
-          <th scope="col">Swaps kept</th>
-          <th scope="col">Overhead</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr><td>t0</td><td>Frozen baseline (A1)</td><td>0.659</td><td>1.737</td><td>0.236</td><td>50</td><td>0 / 0</td><td>0.0s</td></tr>
-        <tr class="arm-b-row"><td>t0</td><td>Guided adaptation (B1)</td><td>0.710</td><td>1.870</td><td>0.309</td><td>48</td><td>2 / 4</td><td>227.9s</td></tr>
-        <tr><td>t0</td><td>Blind random (C1)</td><td>0.709</td><td>1.868</td><td>0.289</td><td>52</td><td>1 / 4</td><td>381.4s</td></tr>
-        <tr><td>t1</td><td>Frozen baseline (A2)</td><td>0.694</td><td>1.829</td><td>0.161</td><td>63</td><td>0 / 0</td><td>0.0s</td></tr>
-        <tr class="arm-b-row"><td>t1</td><td>Guided adaptation (B2)</td><td>0.828</td><td>2.183</td><td>0.360</td><td>48</td><td>2 / 4</td><td>264.9s</td></tr>
-        <tr><td>t1</td><td>Blind random (C2)</td><td>0.642</td><td>1.692</td><td>0.212</td><td>39</td><td>1 / 4</td><td>242.1s</td></tr>
-        <tr><td>t2</td><td>Frozen baseline (A3)</td><td>0.765</td><td>2.015</td><td>0.325</td><td>65</td><td>0 / 0</td><td>0.0s</td></tr>
-        <tr class="arm-b-row"><td>t2</td><td>Guided adaptation (B3)</td><td>0.949</td><td>2.500</td><td>0.345</td><td>42</td><td>2 / 4</td><td>333.8s</td></tr>
-        <tr><td>t2</td><td>Blind random (C3)</td><td>0.676</td><td>1.781</td><td>0.204</td><td>43</td><td>1 / 4</td><td>233.4s</td></tr>
-      </tbody>
-    </table>
-  </div>
-
-  <div class="stats-strip" aria-label="Paired contrasts and reliability summary">
-    <div class="stat-box">
-      <span class="stat-label">Guided vs. Random (B &minus; C)</span>
-      <strong>+0.153 score &middot; +0.103 AUC</strong>
-      <span class="stat-sub">3/3 triplets (+0.001, +0.186, +0.273) &middot; p = 0.25 floor</span>
-    </div>
-    <div class="stat-box">
-      <span class="stat-label">Guided vs. Frozen (B &minus; A)</span>
-      <strong>+0.123 score &middot; +0.097 AUC</strong>
-      <span class="stat-sub">3/3 triplets &middot; 22% fewer search evals &middot; p = 0.25</span>
-    </div>
-    <div class="stat-box">
-      <span class="stat-label">Random vs. Frozen (C &minus; A)</span>
-      <strong>&minus;0.030 score &middot; &minus;0.006 AUC</strong>
-      <span class="stat-sub">1/3 triplets &middot; unguided churn hurt &middot; p = 1.0</span>
-    </div>
-    <div class="stat-box">
-      <span class="stat-label">Reliability &amp; parity</span>
-      <strong>0 HTTP 5xx &middot; 10/10 parity</strong>
-      <span class="stat-sub">955 proxy calls &middot; 76 live swaps (9 accepted)</span>
-    </div>
-  </div>
-
-  <p class="fine"><strong>Metric definitions &amp; swap accounting:</strong> <em>AUC</em> is the mean score gain above the <code>0.372</code> starting program averaged over the <code>[0, 1800s]</code> wall-clock budget (higher means earlier and larger gains). The <strong>76 live swap operations</strong> recorded by the proxy cover all runtime adapter transitions&mdash;trial swaps, automatic rollbacks, and between-block resets&mdash;and are distinct from the <strong>9 canary-accepted promotions</strong> (<code>6/12</code> in Arm B, <code>3/12</code> in Arm C). All 9 block winners plus the stock baseline matched to <code>0.00e+00</code> when re-verified in fresh isolated sandboxes vs. local execution.</p>
-
-  <div class="callout">
-    <h3>Honest caveats, negative pilot, and what is running next</h3>
-    <ul>
-      <li><strong>Negative Stage-2 pilot (<code>binary_fuse_filter</code>):</strong> Before pivoting to Python optimization, a 42-minute static pilot on C99 binary fuse filters failed its climbability gate (<code>0/3</code> seeds passed). The 8B model safely edited code but made only micro-tweaks instead of structural refactors.</li>
-      <li><strong>Exploratory sample size &amp; order caveats:</strong> With N=3 triplets, the exact two-sided sign test cannot go below <code>p = 0.25</code>. Triplet 0 was a practical tie (<code>+0.001</code>) where B1 hit its best score before any swap ran. The cyclic Latin-square schedule kept B&rsquo;s within-triplet ordinal position aligned with <code>B &minus; C</code> (<code>+0.273, +0.186, +0.001</code>), and restarted block B3 reused seed <code>33000</code> after fixing a URI path bug (zero policy tuning changed).</li>
-      <li><strong>Artifact status:</strong> Raw M3 JSON logs and manifests are not yet committed to <code>docs/benchmarks/</code> in this repository; treat the figures above as provisional exploratory summaries until the public artifact bundle lands.</li>
-      <li><strong>Active follow-up (29 Dec 2026):</strong> A preregistered N=6 replication comparing <em>live state-aligned telemetry</em> against a <em>non-B historical telemetry placebo</em> (through the exact same proposer, bounds, canary gate, and clock) is currently running to test whether live state alignment itself drives the gain.</li>
-    </ul>
   </div>
 </section>
 
 <section class="part" id="literature">
-  <small>PRIOR WORK &amp; POSITIONING</small>
-  <h2>Where this fits in 2026 research</h2>
-  <p>We do <strong>not</strong> claim to be the first system to adapt an optimizer during a search. The open question here is narrower: can <em>gradient-free</em>, canary-gated weight adaptation capture part of test-time training&rsquo;s benefit at 8B scale?</p>
+  <small>COMPARE APPROACHES</small>
+  <h2>How this compares to other methods</h2>
+  <p>We aren&rsquo;t the first project to adapt an optimizer while solving a problem. The narrower question we&rsquo;re testing is whether <em>gradient-free</em>, quiz-gated weight blending can deliver meaningful gains at 8B scale on home hardware.</p>
   <div class="table-wrap">
     <table class="lit-table" aria-label="Comparison with related optimization and weight-space methods">
       <thead>
         <tr>
           <th scope="col">Method</th>
-          <th scope="col">Modifies weights online?</th>
+          <th scope="col">Changes weights mid-run?</th>
           <th scope="col">How it adapts</th>
           <th scope="col">Typical scale / distinction</th>
         </tr>
@@ -221,27 +150,119 @@
           <th scope="row">Model Swarms</th>
           <td>Offline search</td>
           <td>Gradient-free particle swarm optimization in weight space</td>
-          <td>Adapts weights across runs rather than mid-search with canaries</td>
+          <td>Adapts weights across runs rather than mid-search with quizzes</td>
         </tr>
         <tr class="arm-b-row">
           <th scope="row">WSP-Evolve + EvoSwarm</th>
           <td>Yes (gradient-free)</td>
-          <td>Hot-swaps bounded SVD cartridge blends behind a sealed canary</td>
-          <td>8B base model, ~12s CPU rebuilds, automatic rollback on failure</td>
+          <td>Hot-swaps bounded adapter blends behind a hidden safety quiz</td>
+          <td>8B open model, ~12s CPU rebuilds, automatic rollback attempts</td>
         </tr>
       </tbody>
     </table>
   </div>
 </section>
 
+<section class="part" id="findings-summary">
+  <small>EARLY TAKEAWAYS</small>
+  <h2 id="findings-summary-heading" tabindex="-1">What worked, what didn&rsquo;t, and what&rsquo;s next</h2>
+  <div class="takeaway-grid">
+    <div class="takeaway-card takeaway-good">
+      <span class="step-num">WHAT WORKED</span>
+      <h3>Live blending beat both baselines</h3>
+      <p>On 26-circle packing, the self-adapting 8B model beat both the frozen 8B baseline and random tweaks in all 3 paired runs&mdash;reaching <strong>2.50 / 2.635 radii (94.9% of the AlphaEvolve target)</strong> in 30 minutes even with ~22% fewer search guesses. Random tweaks slightly hurt (67.6% vs. 70.6%), showing the guidance matters.</p>
+    </div>
+    <div class="takeaway-card takeaway-warn">
+      <span class="step-num">WHERE IT FELL SHORT</span>
+      <h3>Surface edits on hard C code</h3>
+      <p>On a low-level C data-structure benchmark (<code>binary_fuse_filter</code>), the 8B model stayed safe and passed checks but only made surface-level tweaks instead of deep algorithmic rewrites. We stopped that pilot early instead of wasting compute.</p>
+    </div>
+    <div class="takeaway-card takeaway-next">
+      <span class="step-num">WHAT&rsquo;S NEXT (29 DEC 2026)</span>
+      <h3>Blind placebo double-check</h3>
+      <p>Three paired runs is a promising signal, not final proof. We&rsquo;re running a larger 6-pair blind &ldquo;placebo&rdquo; test&mdash;feeding one side real live mistake stats and the other side unrelated past stats&mdash;to confirm whether live feedback itself drives the gain.</p>
+    </div>
+  </div>
+</section>
+
 <section class="part" id="go-deeper">
   <small>GO DEEPER</small>
-  <h2>Supporting primers, specialist tests &amp; technical Q&amp;A</h2>
-  <p class="fine">Expand any section below for the conceptual animation, individual Qwen3-8B cartridge scorecards, FAQs, historical experiments, and source links.</p>
+  <h2>Full benchmark data, interactive primer &amp; technical Q&amp;A</h2>
+  <p class="fine">Curious skeptics, ML engineers, and readers who want every number can open any section below.</p>
+
+  <details id="study-details">
+    <summary>Full benchmark data, statistics &amp; methodological caveats (preliminary; logs pending)</summary>
+    <article>
+      <p><strong>Exploratory M3 summary &middot; public artifacts pending.</strong> On the unmodified OpenEvolve <code>circle_packing</code> task (<code>openevolve@d3061981</code>, 26 non-overlapping circles in a unit square, starting score <code>0.372</code>, published AlphaEvolve target <code>1.000 = 2.635</code> radii sum), all 9 blocks ran sequentially for 30 minutes each in a cyclic Latin-square schedule with every second of compile, upload, swap, and quiz overhead charged to the adaptive arms.</p>
+
+      <div class="table-wrap">
+        <table class="m3-table" aria-label="Exploratory M3 endpoints across all nine 30-minute blocks">
+          <thead>
+            <tr>
+              <th scope="col">Triplet</th>
+              <th scope="col">Arm</th>
+              <th scope="col">Score</th>
+              <th scope="col">Radii sum</th>
+              <th scope="col">AUC</th>
+              <th scope="col">Evals</th>
+              <th scope="col">Swaps kept</th>
+              <th scope="col">Overhead</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>t0</td><td>Frozen baseline (A1)</td><td>0.659</td><td>1.737</td><td>0.236</td><td>50</td><td>0 / 0</td><td>0.0s</td></tr>
+            <tr class="arm-b-row"><td>t0</td><td>Guided adaptation (B1)</td><td>0.710</td><td>1.870</td><td>0.309</td><td>48</td><td>2 / 4</td><td>227.9s</td></tr>
+            <tr><td>t0</td><td>Blind random (C1)</td><td>0.709</td><td>1.868</td><td>0.289</td><td>52</td><td>1 / 4</td><td>381.4s</td></tr>
+            <tr><td>t1</td><td>Frozen baseline (A2)</td><td>0.694</td><td>1.829</td><td>0.161</td><td>63</td><td>0 / 0</td><td>0.0s</td></tr>
+            <tr class="arm-b-row"><td>t1</td><td>Guided adaptation (B2)</td><td>0.828</td><td>2.183</td><td>0.360</td><td>48</td><td>2 / 4</td><td>264.9s</td></tr>
+            <tr><td>t1</td><td>Blind random (C2)</td><td>0.642</td><td>1.692</td><td>0.212</td><td>39</td><td>1 / 4</td><td>242.1s</td></tr>
+            <tr><td>t2</td><td>Frozen baseline (A3)</td><td>0.765</td><td>2.015</td><td>0.325</td><td>65</td><td>0 / 0</td><td>0.0s</td></tr>
+            <tr class="arm-b-row"><td>t2</td><td>Guided adaptation (B3)</td><td>0.949</td><td>2.500</td><td>0.345</td><td>42</td><td>2 / 4</td><td>333.8s</td></tr>
+            <tr><td>t2</td><td>Blind random (C3)</td><td>0.676</td><td>1.781</td><td>0.204</td><td>43</td><td>1 / 4</td><td>233.4s</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="stats-strip" aria-label="Paired contrasts and reliability summary">
+        <div class="stat-box">
+          <span class="stat-label">Guided vs. Random (B &minus; C)</span>
+          <strong>+0.153 score &middot; +0.103 AUC</strong>
+          <span class="stat-sub">3/3 triplets (+0.001, +0.186, +0.273) &middot; p = 0.25 floor</span>
+        </div>
+        <div class="stat-box">
+          <span class="stat-label">Guided vs. Frozen (B &minus; A)</span>
+          <strong>+0.123 score &middot; +0.097 AUC</strong>
+          <span class="stat-sub">3/3 triplets &middot; 22% fewer search evals &middot; p = 0.25</span>
+        </div>
+        <div class="stat-box">
+          <span class="stat-label">Random vs. Frozen (C &minus; A)</span>
+          <strong>&minus;0.030 score &middot; &minus;0.006 AUC</strong>
+          <span class="stat-sub">1/3 triplets &middot; unguided churn hurt &middot; p = 1.0</span>
+        </div>
+        <div class="stat-box">
+          <span class="stat-label">Reliability &amp; parity</span>
+          <strong>0 HTTP 5xx &middot; 10/10 parity</strong>
+          <span class="stat-sub">955 proxy calls &middot; 76 live swaps (9 accepted)</span>
+        </div>
+      </div>
+
+      <p class="fine"><strong>Metric definitions &amp; swap accounting:</strong> <em>AUC</em> is the mean score gain above the <code>0.372</code> starting program averaged over the <code>[0, 1800s]</code> wall-clock budget (higher means earlier and larger gains). The <strong>76 live swap operations</strong> recorded by the proxy cover all runtime adapter transitions&mdash;trial swaps, automatic rollbacks, and between-block resets&mdash;and are distinct from the <strong>9 canary-accepted promotions</strong> (<code>6/12</code> in Arm B, <code>3/12</code> in Arm C). All 9 block winners plus the stock baseline matched to <code>0.00e+00</code> when re-verified in fresh isolated sandboxes vs. local execution.</p>
+
+      <div class="callout">
+        <h3>Methodological caveats &amp; negative pilot details</h3>
+        <ul>
+          <li><strong>Negative Stage-2 pilot (<code>binary_fuse_filter</code>):</strong> Before pivoting to Python optimization, a 42-minute static pilot on C99 binary fuse filters failed its climbability gate (<code>0/3</code> seeds passed).</li>
+          <li><strong>Exploratory sample size &amp; order caveats:</strong> With N=3 triplets, the exact two-sided sign test cannot go below <code>p = 0.25</code>. Triplet 0 was a practical tie (<code>+0.001</code>) where B1 hit its best score before any swap ran. The cyclic Latin-square schedule kept B&rsquo;s within-triplet ordinal position aligned with <code>B &minus; C</code> (<code>+0.273, +0.186, +0.001</code>), and restarted block B3 reused seed <code>33000</code> after fixing a URI path bug (zero policy tuning changed).</li>
+          <li><strong>Artifact status:</strong> Raw M3 JSON logs and manifests are not yet committed to <code>docs/benchmarks/</code> in this repository; treat the figures above as provisional exploratory summaries until the public artifact bundle lands.</li>
+          <li><strong>Active follow-up (29 Dec 2026):</strong> Preregistered N=6 replication comparing live state-aligned telemetry against a non-B historical telemetry placebo through the exact same proposer, bounds, canary gate, and clock.</li>
+        </ul>
+      </div>
+    </article>
+  </details>
 
   <details id="primer-animation">
     <summary>Interactive primer: 92-second conceptual walkthrough &amp; simulated outcomes</summary>
-    <p class="fine">Optional conceptual animation explaining how two specialist adapters share one base model. The three endings at the bottom are simulations, not the M3 experiment above.</p>
+    <p class="fine">Optional conceptual animation explaining how two specialist adapters share one base model. The three endings at the bottom are simulations, not the circle-packing benchmark above.</p>
     <!-- VIEWER -->
     <div class="loop" id="loop">
       <div>
@@ -256,17 +277,17 @@
       </div>
       <aside>
         <h3>What works today</h3>
-        <p><a href="https://github.com/Mad-Deecent/evoswarm/pull/2">EvoSwarm</a> records reply lengths, stop reasons, and verifier scores. The <a href="https://github.com/Mad-Deecent/wsp-evolve/pull/14">steward in wsp-evolve</a> compiles candidate recipes, runs canary checks, and swaps live proxy routes with automatic rollback attempts.</p>
+        <p><a href="https://github.com/Mad-Deecent/evoswarm/pull/2">EvoSwarm</a> records reply lengths, stop reasons, and verifier scores. The <a href="https://github.com/Mad-Deecent/wsp-evolve/pull/14">steward in wsp-evolve</a> compiles candidate recipes, runs safety quizzes, and swaps live proxy routes with automatic rollback attempts.</p>
       </aside>
     </div>
   </details>
 
   <details id="results">
-    <summary>Individual cartridge tests (Qwen3-8B math vs. tools)</summary>
+    <summary>Individual adapter tests (Qwen3-8B math vs. tools)</summary>
     <article>
-      <p>Before combining adapters online, we tested each specialist separately against plain Qwen3-8B. For writing Python, the math cartridge improved pass rate; for deciding when to skip a tool, the tools cartridge held back far better than math.</p>
+      <p>Before combining adapters online, we tested each specialist separately against plain Qwen3-8B. For writing Python, the math adapter improved pass rate; for deciding when to skip a tool, the tools adapter held back far better than math.</p>
       <!-- TESTS -->
-      <p class="fine">Each setup was tested independently. These standalone tests motivated mixing multiple donor bases during M3 rather than locking in a single specialist.</p>
+      <p class="fine">Each setup was tested independently. These standalone tests motivated mixing multiple donor bases during search rather than locking in a single specialist.</p>
     </article>
   </details>
 

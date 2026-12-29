@@ -365,8 +365,8 @@ function replay(t) {
 el("ask").onclick = async () => {
   stopHere();
   if (document.fullscreenElement) await document.exitFullscreen();
-  const dest = el("m3-results") || el("try");
-  const heading = el("m3-results-heading") || dest;
+  const dest = el("findings-summary") || el("try");
+  const heading = el("findings-summary-heading") || dest;
   dest.scrollIntoView({ block: "start" });
   heading.focus({ preventScroll: true });
 };
