@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -44,7 +45,7 @@ def _scan_max_step_seq(report_dir: Path) -> int:
         match = _CANARY_REPORT_RE.match(entry.name)
         if match is None:
             continue
-        if not entry.is_file():
+        if not stat.S_ISREG(entry.stat().st_mode):
             continue
         max_seq = max(max_seq, int(match.group(1)))
     return max_seq
