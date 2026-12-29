@@ -105,10 +105,7 @@ def main() -> int:
     prereg["config_sha256"] = rpr.canonical_config_sha256(prereg)
     prereg_path = out_dir / f"prereg_{args.tag}.json"
     if prereg_path.exists():
-        existing = json.loads(prereg_path.read_text(encoding="utf-8"))
-        prev_sha = str(existing.get("config_sha256") or rpr.canonical_config_sha256(existing))
-        if prev_sha != prereg["config_sha256"]:
-            raise RuntimeError(f"Refusing to overwrite {prereg_path}: config_sha256 {prev_sha} != {prereg['config_sha256']}")
+        rpr.validate_prereg_file(prereg_path, prereg)
     else:
         poh.atomic_write_json(prereg_path, prereg)
     print(f"[M4.2b {args.tag}] schedule={[(e['block_id'], e['pair_order'], e['placebo_source']) for e in schedule]}", flush=True)

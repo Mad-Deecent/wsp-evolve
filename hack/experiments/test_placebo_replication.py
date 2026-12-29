@@ -23,6 +23,8 @@ from run_placebo_replication import (  # noqa: E402
     propose_telemetry_guided_mutation,
     select_tick_window_stats,
     starting_recipe_dict,
+    validate_prereg_file,
+    worker_can_dispatch,
 )
 
 
@@ -202,3 +204,51 @@ def test_config_sha256_covers_input_hashes() -> None:
         mut = dict(base)
         mut[k] = "changed" if k != "stock_baseline_score" else 0.50
         assert canonical_config_sha256(mut) != h0, f"Hash ignored {k}"
+
+
+def test_validate_prereg_file_rejects_tampered_stored_hash(tmp_path: Path) -> None:
+    import json
+
+    orig = {"task_name": "circle_packing", "block_wall_s": 1800, "initial_program_sha256": "aaa"}
+    orig_sha = canonical_config_sha256(orig)
+    tampered = dict(orig, block_wall_s=900, config_sha256=orig_sha)
+    p = tmp_path / "prereg_e4.json"
+    p.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="invalid"):
+        validate_prereg_file(p, orig)
+
+    # Also test genuine mismatch (valid hash on disk != expected)
+    other = dict(orig, block_wall_s=900)
+    other["config_sha256"] = canonical_config_sha256(other)
+    p.write_text(json.dumps(other), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Refusing to overwrite"):
+        validate_prereg_file(p, orig)
+
+
+def test_abort_event_stops_paused_workers() -> None:
+    import threading
+
+    pause_event = threading.Event()
+    abort_event = threading.Event()
+    dispatched = 0
+    started = threading.Event()
+
+    def _worker() -> None:
+        nonlocal dispatched
+        started.set()
+        while not abort_event.is_set():
+            if not pause_event.wait(timeout=0.05):
+                continue
+            if not worker_can_dispatch(False, pause_event, abort_event):
+                break
+            dispatched += 1
+
+    t = threading.Thread(target=_worker)
+    t.start()
+    assert started.wait(timeout=1.0)
+    # Simulate failed rollback: abort BEFORE resuming workers.
+    abort_event.set()
+    pause_event.set()
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert dispatched == 0
