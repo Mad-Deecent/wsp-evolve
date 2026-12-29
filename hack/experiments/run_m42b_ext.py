@@ -35,6 +35,7 @@ def main() -> int:
     p.add_argument("--pair-idx-start", type=int, default=0)
     p.add_argument("--seed-base", type=int, default=241000)
     p.add_argument("--order-seed", type=int, default=202612299)
+    p.add_argument("--staging-prefix", default=None, help="HF repo prefix for run-scoped staging repos")
     p.add_argument("--atespace", default=os.environ.get("ATE_ATESPACE", "default"))
     args = p.parse_args()
 
@@ -46,14 +47,15 @@ def main() -> int:
     eval_src = (task_dir / "evaluator.py").read_text(encoding="utf-8")
     bank = json.loads(Path(os.environ.get("WSP_PLACEBO_BANK", str(HERE / "placebo_telemetry_bank.json"))).read_text(encoding="utf-8"))
 
-    # Isolate served-model check & HF repo cleanup strictly to THIS release/prefix!
+    # Isolate served-model check & HF repo prefix strictly to THIS release/invocation.
     vllm_url = args.vllm_models_url
     def _slice_models(models_url=vllm_url):
         data = poh._get_json(models_url, timeout=20.0).get("data") or []
         return sorted(str(x.get("id")) for x in data)
     poh._served_model_ids = _slice_models
     rpr._served_model_ids = _slice_models
-    staging_prefix = f"{os.environ.get('WSP_HF_OWNER', 'btdeviant')}/wsp-stage-ext-{args.tag}-"
+    owner = os.environ.get("WSP_HF_OWNER", "btdeviant")
+    staging_prefix = args.staging_prefix or f"{owner}/wsp-stage-ext-{args.tag}-"
 
     rng = random.Random(args.order_seed)
     sources = ["A1", "A2", "A3", "C1", "C2", "C3"]
@@ -64,7 +66,8 @@ def main() -> int:
         pid = args.pair_idx_start + k
         pat = rng.choice(("BP", "PB"))
         src = sources[k]
-        pair_seeds[pid] = args.seed_base + k * 11000
+        # Derive seeds from absolute pair index so disjoint invocations never collide.
+        pair_seeds[pid] = args.seed_base + pid * 11000
         seq = [("B", "aligned_telemetry"), ("P", "placebo_telemetry")] if pat == "BP" else [("P", "placebo_telemetry"), ("B", "aligned_telemetry")]
         for pos, (pfx, arm) in enumerate(seq):
             schedule.append({
@@ -87,10 +90,18 @@ def main() -> int:
         "max_tokens": 8192,
         "enable_thinking": True,
         "worker_count": 3,
-        "pair_base_seeds": [pair_seeds.get(i, args.seed_base) for i in range(max(pair_seeds) + 1)],
+        "pair_base_seeds": [pair_seeds.get(i, args.seed_base + i * 11000) for i in range(max(pair_seeds) + 1)],
         "schedule": schedule,
     }
-    poh.atomic_write_json(out_dir / f"prereg_{args.tag}.json", prereg)
+    prereg["config_sha256"] = rpr.canonical_config_sha256(prereg)
+    prereg_path = out_dir / f"prereg_{args.tag}.json"
+    if prereg_path.exists():
+        existing = json.loads(prereg_path.read_text(encoding="utf-8"))
+        prev_sha = str(existing.get("config_sha256") or rpr.canonical_config_sha256(existing))
+        if prev_sha != prereg["config_sha256"]:
+            raise RuntimeError(f"Refusing to overwrite {prereg_path}: config_sha256 {prev_sha} != {prereg['config_sha256']}")
+    else:
+        poh.atomic_write_json(prereg_path, prereg)
     print(f"[M4.2b {args.tag}] schedule={[(e['block_id'], e['pair_order'], e['placebo_source']) for e in schedule]}", flush=True)
 
     for entry in schedule:

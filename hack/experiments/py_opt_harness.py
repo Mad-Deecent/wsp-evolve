@@ -581,7 +581,7 @@ def compile_and_upload_recipe(recipe_dict: dict[str, Any], repo_id: str) -> tupl
 
         t1 = time.monotonic()
         api = HfApi()
-        api.create_repo(repo_id=repo_id, repo_type="model", private=True, exist_ok=True)
+        api.create_repo(repo_id=repo_id, repo_type="model", private=True, exist_ok=False)
         api.upload_folder(repo_id=repo_id, repo_type="model", folder_path=str(out_dir))
         upload_s = round(time.monotonic() - t1, 3)
         return compile_s, upload_s, adapter_sha

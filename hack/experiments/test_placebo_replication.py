@@ -14,6 +14,9 @@ if str(HERE) not in sys.path:
 from run_placebo_replication import (  # noqa: E402
     PLACEBO_SOURCE_BLOCKS,
     build_balanced_schedule,
+    canonical_config_sha256,
+    compute_attempt_seed,
+    delete_tracked_staging_repos,
     exact_paired_sign_flip_p,
     extract_placebo_bank,
     propose_telemetry_guided_mutation,
@@ -124,3 +127,37 @@ def test_exact_paired_sign_flip_p() -> None:
     # Symmetric zero mean -> p = 1.0
     res_sym = exact_paired_sign_flip_p([0.1, -0.1, 0.2, -0.2, 0.05, -0.05])
     assert res_sym["exact_p"] == 1.0
+
+
+def test_delete_tracked_staging_repos_scoped_and_surfaces_errors() -> None:
+    calls: list[str] = []
+
+    def _fake_delete(repo_id: str) -> bool:
+        calls.append(repo_id)
+        if repo_id.endswith("fail"):
+            return False
+        if repo_id.endswith("boom"):
+            raise RuntimeError("network down")
+        return True
+
+    deleted, errors = delete_tracked_staging_repos(
+        {"org/run1-ok", "org/run1-fail", "org/run1-boom"},
+        delete_fn=_fake_delete,
+    )
+    assert calls == ["org/run1-boom", "org/run1-fail", "org/run1-ok"]
+    assert deleted == ["org/run1-ok"]
+    assert errors["org/run1-fail"] == "delete_returned_false"
+    assert "RuntimeError: network down" in errors["org/run1-boom"]
+
+
+def test_canonical_config_sha256_detects_drift() -> None:
+    cfg1 = {"block_wall_s": 1800, "pair_base_seeds": [1, 2], "frozen_at": "2026-01-01T00:00:00Z"}
+    cfg2 = {"block_wall_s": 1800, "pair_base_seeds": [1, 2], "frozen_at": "2026-12-29T00:00:00Z"}
+    cfg3 = {"block_wall_s": 900, "pair_base_seeds": [1, 2], "frozen_at": "2026-12-29T00:00:00Z"}
+    assert canonical_config_sha256(cfg1) == canonical_config_sha256(cfg2)
+    assert canonical_config_sha256(cfg1) != canonical_config_sha256(cfg3)
+
+
+def test_attempt_seed_worker_independent() -> None:
+    assert compute_attempt_seed(41000, 1) == compute_attempt_seed(41000, 1)
+    assert compute_attempt_seed(41000, 1) != compute_attempt_seed(41000, 2)
